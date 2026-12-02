@@ -75,6 +75,213 @@ def crear_base_datos_si_no_existe():
             conn.close()
 
 
+def _crear_funciones_equivalencia_pin(cur) -> None:
+    """Crea funciones SQL para resolver PIN/cédula con único candidato claro sin asumir cruces."""
+    cur.execute("""
+        CREATE OR REPLACE FUNCTION fn_pin_canonico(p_val TEXT)
+        RETURNS TEXT
+        LANGUAGE sql
+        IMMUTABLE
+        AS $$
+            SELECT CASE
+                WHEN COALESCE(BTRIM(p_val), '') = '' THEN ''
+                WHEN LTRIM(BTRIM(p_val), '0') = '' THEN '0'
+                ELSE LTRIM(BTRIM(p_val), '0')
+            END;
+        $$;
+    """)
+
+    cur.execute("""
+        CREATE OR REPLACE FUNCTION fn_resolver_empleado_pin(p_pin_marcacion TEXT)
+        RETURNS TEXT
+        LANGUAGE plpgsql
+        STABLE
+        AS $$
+        DECLARE
+            v_raw TEXT := COALESCE(BTRIM(p_pin_marcacion), '');
+            v_canon TEXT := fn_pin_canonico(v_raw);
+            v_9_primeros TEXT := CASE WHEN LENGTH(v_raw) >= 9 THEN LEFT(v_raw, 9) ELSE '' END;
+            v_9_ultimos TEXT := CASE WHEN LENGTH(v_raw) >= 9 THEN RIGHT(v_raw, 9) ELSE '' END;
+            v_9_finales TEXT := CASE WHEN LENGTH(v_canon) >= 9 THEN RIGHT(v_canon, 9) ELSE '' END;
+            v_match TEXT;
+            v_cnt INT;
+        BEGIN
+            IF v_raw = '' THEN
+                RETURN NULL;
+            END IF;
+
+            -- 1. Coincidencia exacta o sin ceros a la izquierda
+            SELECT e.pin INTO v_match
+            FROM empleados e
+            WHERE BTRIM(e.pin) = v_raw
+               OR fn_pin_canonico(e.pin) = v_canon
+            ORDER BY CASE WHEN BTRIM(e.pin) = v_raw THEN 0 ELSE 1 END, e.pin ASC
+            LIMIT 1;
+            IF v_match IS NOT NULL THEN
+                RETURN v_match;
+            END IF;
+
+            -- 2. Coincidencia por 9 primeros dígitos (relojes antiguos que recortan a 9 chars)
+            IF v_9_primeros <> '' THEN
+                SELECT COUNT(DISTINCT e.pin), MIN(e.pin)
+                INTO v_cnt, v_match
+                FROM empleados e
+                WHERE LEFT(BTRIM(e.pin), 9) = v_9_primeros
+                   OR LEFT(fn_pin_canonico(e.pin), 9) = v_9_primeros;
+                IF v_cnt = 1 AND v_match IS NOT NULL THEN
+                    RETURN v_match;
+                END IF;
+            END IF;
+
+            -- 3. Coincidencia por 9 últimos dígitos (registro con base en últimos 9 dígitos / prefijo 0 o 1)
+            IF v_9_ultimos <> '' THEN
+                SELECT COUNT(DISTINCT e.pin), MIN(e.pin)
+                INTO v_cnt, v_match
+                FROM empleados e
+                WHERE RIGHT(BTRIM(e.pin), 9) = v_9_ultimos
+                   OR RIGHT(fn_pin_canonico(e.pin), 9) = v_9_ultimos;
+                IF v_cnt = 1 AND v_match IS NOT NULL THEN
+                    RETURN v_match;
+                END IF;
+            END IF;
+
+            -- 4. Coincidencia por 9 dígitos finales (validación explícita adicional sobre raíz final)
+            IF v_9_finales <> '' THEN
+                SELECT COUNT(DISTINCT e.pin), MIN(e.pin)
+                INTO v_cnt, v_match
+                FROM empleados e
+                WHERE RIGHT(fn_pin_canonico(e.pin), 9) = v_9_finales;
+                IF v_cnt = 1 AND v_match IS NOT NULL THEN
+                    RETURN v_match;
+                END IF;
+            END IF;
+
+            RETURN NULL;
+        END;
+        $$;
+    """)
+
+
+def _crear_tablas_rrhh(cur) -> None:
+    """Crea y migra las tablas del módulo de RR. HH. (reglas, horarios, turnos y asignaciones)."""
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS rrhh_reglas_jornada (
+            id SERIAL PRIMARY KEY,
+            compania_id INT REFERENCES companias(id) ON DELETE CASCADE,
+            nombre VARCHAR(120) NOT NULL,
+            tipo_semana SMALLINT NOT NULL DEFAULT 5 CHECK (tipo_semana IN (4, 5, 7)),
+            horas_diarias NUMERIC(5, 2) NOT NULL DEFAULT 8.00 CHECK (horas_diarias > 0),
+            horas_semanales NUMERIC(5, 2) NOT NULL DEFAULT 40.00 CHECK (horas_semanales > 0),
+            tolerancia_entrada_min INT NOT NULL DEFAULT 10 CHECK (tolerancia_entrada_min >= 0),
+            tolerancia_salida_min INT NOT NULL DEFAULT 10 CHECK (tolerancia_salida_min >= 0),
+            descontar_receso_defecto BOOLEAN NOT NULL DEFAULT TRUE,
+            activo BOOLEAN NOT NULL DEFAULT TRUE,
+            creado_en TIMESTAMP NOT NULL DEFAULT NOW()
+        );
+    """)
+
+    cur.execute("ALTER TABLE rrhh_reglas_jornada DROP CONSTRAINT IF EXISTS rrhh_reglas_jornada_tipo_semana_check;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD CONSTRAINT rrhh_reglas_jornada_tipo_semana_check CHECK (tipo_semana IN (4, 5, 7));")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS compania_id INT REFERENCES companias(id) ON DELETE CASCADE;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS tipo_semana SMALLINT NOT NULL DEFAULT 5;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS horas_diarias NUMERIC(5, 2) NOT NULL DEFAULT 8.00;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS horas_semanales NUMERIC(5, 2) NOT NULL DEFAULT 40.00;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS tolerancia_entrada_min INT NOT NULL DEFAULT 10;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS tolerancia_salida_min INT NOT NULL DEFAULT 10;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS descontar_receso_defecto BOOLEAN NOT NULL DEFAULT TRUE;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS activo BOOLEAN NOT NULL DEFAULT TRUE;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS creado_en TIMESTAMP NOT NULL DEFAULT NOW();")
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS rrhh_horarios (
+            id SERIAL PRIMARY KEY,
+            empacadora_id INT REFERENCES empacadoras(id) ON DELETE SET NULL,
+            codigo VARCHAR(30) UNIQUE NOT NULL,
+            nombre VARCHAR(120) NOT NULL,
+            hora_entrada TIME NOT NULL,
+            hora_salida TIME NOT NULL,
+            cruza_medianoche BOOLEAN NOT NULL DEFAULT FALSE,
+            receso_minutos INT NOT NULL DEFAULT 60 CHECK (receso_minutos >= 0),
+            descontar_receso BOOLEAN NOT NULL DEFAULT TRUE,
+            dias_semana VARCHAR(30) NOT NULL DEFAULT '1,2,3,4,5',
+            activo BOOLEAN NOT NULL DEFAULT TRUE,
+            creado_en TIMESTAMP NOT NULL DEFAULT NOW()
+        );
+    """)
+
+    cur.execute("ALTER TABLE rrhh_horarios ADD COLUMN IF NOT EXISTS empacadora_id INT REFERENCES empacadoras(id) ON DELETE SET NULL;")
+    cur.execute("ALTER TABLE rrhh_horarios ADD COLUMN IF NOT EXISTS cruza_medianoche BOOLEAN NOT NULL DEFAULT FALSE;")
+    cur.execute("ALTER TABLE rrhh_horarios ADD COLUMN IF NOT EXISTS receso_minutos INT NOT NULL DEFAULT 60;")
+    cur.execute("ALTER TABLE rrhh_horarios ADD COLUMN IF NOT EXISTS descontar_receso BOOLEAN NOT NULL DEFAULT TRUE;")
+    cur.execute("ALTER TABLE rrhh_horarios ADD COLUMN IF NOT EXISTS dias_semana VARCHAR(30) NOT NULL DEFAULT '1,2,3,4,5';")
+    cur.execute("ALTER TABLE rrhh_horarios ADD COLUMN IF NOT EXISTS activo BOOLEAN NOT NULL DEFAULT TRUE;")
+    cur.execute("ALTER TABLE rrhh_horarios ADD COLUMN IF NOT EXISTS creado_en TIMESTAMP NOT NULL DEFAULT NOW();")
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS rrhh_turnos (
+            id SERIAL PRIMARY KEY,
+            regla_id INT REFERENCES rrhh_reglas_jornada(id) ON DELETE SET NULL,
+            codigo VARCHAR(30) UNIQUE NOT NULL,
+            nombre VARCHAR(120) NOT NULL,
+            descripcion VARCHAR(255) DEFAULT '',
+            es_rotativo BOOLEAN NOT NULL DEFAULT FALSE,
+            activo BOOLEAN NOT NULL DEFAULT TRUE,
+            creado_en TIMESTAMP NOT NULL DEFAULT NOW()
+        );
+    """)
+
+    cur.execute("ALTER TABLE rrhh_turnos ADD COLUMN IF NOT EXISTS regla_id INT REFERENCES rrhh_reglas_jornada(id) ON DELETE SET NULL;")
+    cur.execute("ALTER TABLE rrhh_turnos ADD COLUMN IF NOT EXISTS descripcion VARCHAR(255) DEFAULT '';")
+    cur.execute("ALTER TABLE rrhh_turnos ADD COLUMN IF NOT EXISTS es_rotativo BOOLEAN NOT NULL DEFAULT FALSE;")
+    cur.execute("ALTER TABLE rrhh_turnos ADD COLUMN IF NOT EXISTS activo BOOLEAN NOT NULL DEFAULT TRUE;")
+    cur.execute("ALTER TABLE rrhh_turnos ADD COLUMN IF NOT EXISTS creado_en TIMESTAMP NOT NULL DEFAULT NOW();")
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS rrhh_turno_horarios (
+            turno_id INT NOT NULL REFERENCES rrhh_turnos(id) ON DELETE CASCADE,
+            horario_id INT NOT NULL REFERENCES rrhh_horarios(id) ON DELETE CASCADE,
+            orden SMALLINT NOT NULL DEFAULT 1,
+            PRIMARY KEY (turno_id, horario_id)
+        );
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS rrhh_asignaciones (
+            id SERIAL PRIMARY KEY,
+            ambito VARCHAR(20) NOT NULL CHECK (ambito IN ('EMPLEADO', 'CARGO', 'DEPARTAMENTO')),
+            pin_empleado VARCHAR(30) REFERENCES empleados(pin) ON DELETE CASCADE,
+            cargo_id INT REFERENCES cargos(id) ON DELETE CASCADE,
+            departamento_id INT REFERENCES departamentos(id) ON DELETE CASCADE,
+            turno_id INT REFERENCES rrhh_turnos(id) ON DELETE SET NULL,
+            horario_id INT REFERENCES rrhh_horarios(id) ON DELETE SET NULL,
+            regla_id INT REFERENCES rrhh_reglas_jornada(id) ON DELETE SET NULL,
+            prioridad SMALLINT NOT NULL DEFAULT 10,
+            vigente_desde DATE NOT NULL DEFAULT CURRENT_DATE,
+            vigente_hasta DATE,
+            activo BOOLEAN NOT NULL DEFAULT TRUE,
+            creado_en TIMESTAMP NOT NULL DEFAULT NOW(),
+            CONSTRAINT chk_rrhh_asig_objetivo CHECK (
+                (ambito = 'EMPLEADO' AND pin_empleado IS NOT NULL) OR
+                (ambito = 'CARGO' AND cargo_id IS NOT NULL) OR
+                (ambito = 'DEPARTAMENTO' AND departamento_id IS NOT NULL)
+            )
+        );
+    """)
+
+    cur.execute("ALTER TABLE rrhh_asignaciones DROP CONSTRAINT IF EXISTS chk_rrhh_asig_esquema;")
+    cur.execute("ALTER TABLE rrhh_asignaciones ADD COLUMN IF NOT EXISTS horario_id INT REFERENCES rrhh_horarios(id) ON DELETE SET NULL;")
+    cur.execute("ALTER TABLE rrhh_asignaciones ADD COLUMN IF NOT EXISTS regla_id INT REFERENCES rrhh_reglas_jornada(id) ON DELETE SET NULL;")
+    cur.execute("ALTER TABLE rrhh_asignaciones ADD COLUMN IF NOT EXISTS prioridad SMALLINT NOT NULL DEFAULT 10;")
+    cur.execute("ALTER TABLE rrhh_asignaciones ADD COLUMN IF NOT EXISTS vigente_desde DATE NOT NULL DEFAULT CURRENT_DATE;")
+    cur.execute("ALTER TABLE rrhh_asignaciones ADD COLUMN IF NOT EXISTS vigente_hasta DATE;")
+    cur.execute("ALTER TABLE rrhh_asignaciones ADD COLUMN IF NOT EXISTS activo BOOLEAN NOT NULL DEFAULT TRUE;")
+    cur.execute("ALTER TABLE rrhh_asignaciones ADD COLUMN IF NOT EXISTS creado_en TIMESTAMP NOT NULL DEFAULT NOW();")
+
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_rrhh_asig_emp ON rrhh_asignaciones (pin_empleado, activo);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_rrhh_asig_cargo ON rrhh_asignaciones (cargo_id, activo);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_rrhh_asig_dep ON rrhh_asignaciones (departamento_id, activo);")
+
+
 def init_db():
     # 1. Asegurar que la base de datos exista
     crear_base_datos_si_no_existe()
@@ -130,13 +337,31 @@ def init_db():
             );
         """)
 
-        # Tabla de Dispositivos (Soporta Push ADMS y Pull Standalone con múltiples áreas físicas)
+        # Tabla de Cargos (Relación opcional con Empacadoras y Departamentos)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS cargos (
+                id SERIAL PRIMARY KEY,
+                empacadora_id INT REFERENCES empacadoras(id) ON DELETE SET NULL,
+                departamento_id INT REFERENCES departamentos(id) ON DELETE SET NULL,
+                nombre VARCHAR(120) NOT NULL,
+                descripcion VARCHAR(255) DEFAULT '',
+                activo BOOLEAN DEFAULT TRUE
+            );
+        """)
+
+        cur.execute("ALTER TABLE cargos ADD COLUMN IF NOT EXISTS empacadora_id INT REFERENCES empacadoras(id) ON DELETE SET NULL;")
+        cur.execute("ALTER TABLE cargos ADD COLUMN IF NOT EXISTS departamento_id INT REFERENCES departamentos(id) ON DELETE SET NULL;")
+        cur.execute("ALTER TABLE cargos ADD COLUMN IF NOT EXISTS descripcion VARCHAR(255) DEFAULT '';")
+        cur.execute("ALTER TABLE cargos ADD COLUMN IF NOT EXISTS activo BOOLEAN DEFAULT TRUE;")
+
+        # Tabla de Dispositivos (Soporta Push ADMS y Pull Standalone con áreas dinámicas y firmware registrado)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS dispositivos (
                 sn VARCHAR(50) PRIMARY KEY,
                 empacadora_id INT REFERENCES empacadoras(id),
                 nombre VARCHAR(100) NOT NULL,
-                rol VARCHAR(30) NOT NULL CHECK (rol IN ('COMEDOR', 'EMPAQUE', 'PALETIZADO', 'OFICINA', 'GARITA')),
+                rol VARCHAR(120) NOT NULL,
+                firmware VARCHAR(80),
                 tipo_conexion VARCHAR(20) DEFAULT 'PUSH_ADMS',
                 ip_address VARCHAR(50),
                 port INT DEFAULT 4370,
@@ -144,9 +369,11 @@ def init_db():
             );
         """)
 
-        # Migración segura por si la tabla dispositivos ya existía con el CHECK anterior
+        # Migración segura: eliminar vista dependiente antes de alterar rol y agregar firmware
+        cur.execute("DROP VIEW IF EXISTS v_marcaciones_detalle;")
         cur.execute("ALTER TABLE dispositivos DROP CONSTRAINT IF EXISTS dispositivos_rol_check;")
-        cur.execute("ALTER TABLE dispositivos ADD CONSTRAINT dispositivos_rol_check CHECK (rol IN ('COMEDOR', 'EMPAQUE', 'PALETIZADO', 'OFICINA', 'GARITA'));")
+        cur.execute("ALTER TABLE dispositivos ALTER COLUMN rol TYPE VARCHAR(120);")
+        cur.execute("ALTER TABLE dispositivos ADD COLUMN IF NOT EXISTS firmware VARCHAR(80);")
 
         # Tabla de Empleados (100% compatible con estructura nativa ZKTeco)
         cur.execute("""
@@ -156,6 +383,8 @@ def init_db():
                 nombres VARCHAR(150) NOT NULL,
                 empacadora_id INT REFERENCES empacadoras(id) ON DELETE RESTRICT,
                 departamento_id INT REFERENCES departamentos(id) ON DELETE SET NULL,
+                cargo_id INT REFERENCES cargos(id) ON DELETE SET NULL,
+                fecha_contratacion DATE,
                 area VARCHAR(100),
                 privilege INT DEFAULT 0,
                 password VARCHAR(30) DEFAULT '',
@@ -164,8 +393,10 @@ def init_db():
             );
         """)
 
-        # Migración segura en empleados para compatibilidad nativa ZKTeco
+        # Migración segura en empleados para compatibilidad nativa ZKTeco y campos organizacionales
         cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS departamento_id INT REFERENCES departamentos(id) ON DELETE SET NULL;")
+        cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS cargo_id INT REFERENCES cargos(id) ON DELETE SET NULL;")
+        cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS fecha_contratacion DATE;")
         cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS privilege INT DEFAULT 0;")
         cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS password VARCHAR(30) DEFAULT '';")
         cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS card_number VARCHAR(30) DEFAULT '';")
@@ -231,12 +462,33 @@ def init_db():
         """)
 
         cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_empleados_cargo ON empleados (cargo_id);
+        """)
+
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cargos_empacadora ON cargos (empacadora_id);
+        """)
+
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cargos_departamento ON cargos (departamento_id);
+        """)
+
+        cur.execute("""
             CREATE INDEX IF NOT EXISTS idx_empleado_haciendas_empacadora ON empleado_haciendas (empacadora_id);
         """)
 
+        # Tablas del módulo de RR. HH. (reglas, horarios, turnos y asignaciones)
+        _crear_tablas_rrhh(cur)
+
+        # Funciones de equivalencia de PIN/cédula sin duplicar ni cruzar candidatos ambiguos
+        _crear_funciones_equivalencia_pin(cur)
+
         # Vista de marcaciones enriquecidas (asistencia, comedor, dispositivo, hacienda y compañía)
         cur.execute("""
-            CREATE OR REPLACE VIEW v_marcaciones_detalle AS
+            DROP VIEW IF EXISTS v_marcaciones_detalle;
+        """)
+        cur.execute("""
+            CREATE VIEW v_marcaciones_detalle AS
             SELECT
                 m.id AS marcacion_id,
                 m.fecha_hora,
@@ -256,12 +508,15 @@ def init_db():
                 COALESCE(emp.nombre, 'Sin Hacienda') AS hacienda_nombre,
                 comp.nombre AS compania_nombre,
                 m.estado_verificacion,
-                (e.pin IS NULL) AS sin_registro_maestro
+                (e.pin IS NULL) AS sin_registro_maestro,
+                cg.nombre AS cargo
             FROM marcaciones m
             LEFT JOIN empleados e
-                ON LTRIM(TRIM(m.pin_empleado), '0') = LTRIM(TRIM(e.pin), '0')
+                ON e.pin = fn_resolver_empleado_pin(m.pin_empleado)
             LEFT JOIN departamentos dept
                 ON e.departamento_id = dept.id
+            LEFT JOIN cargos cg
+                ON e.cargo_id = cg.id
             LEFT JOIN dispositivos d
                 ON m.sn_dispositivo = d.sn
             LEFT JOIN empacadoras emp
@@ -272,7 +527,10 @@ def init_db():
 
         # Vista de personal con haciendas y áreas autorizadas
         cur.execute("""
-            CREATE OR REPLACE VIEW v_empleados_autorizaciones AS
+            DROP VIEW IF EXISTS v_empleados_autorizaciones;
+        """)
+        cur.execute("""
+            CREATE VIEW v_empleados_autorizaciones AS
             SELECT
                 e.pin,
                 e.cedula,
@@ -291,10 +549,14 @@ def init_db():
                 STRING_AGG(
                     DISTINCT CONCAT(e_hac.codigo, ':', eh.area_autorizada),
                     ', ' ORDER BY CONCAT(e_hac.codigo, ':', eh.area_autorizada)
-                ) AS areas_autorizadas
+                ) AS areas_autorizadas,
+                cg.nombre AS cargo,
+                e.fecha_contratacion
             FROM empleados e
             LEFT JOIN departamentos dept
                 ON e.departamento_id = dept.id
+            LEFT JOIN cargos cg
+                ON e.cargo_id = cg.id
             LEFT JOIN empacadoras emp_base
                 ON e.empacadora_id = emp_base.id
             LEFT JOIN companias comp
@@ -313,22 +575,25 @@ def init_db():
                 e.empacadora_id,
                 emp_base.codigo,
                 emp_base.nombre,
-                comp.nombre;
+                comp.nombre,
+                cg.nombre,
+                e.fecha_contratacion;
         """)
 
-        # Otorgar acceso de lectura a las vistas si el rol rrhhconsulta_ia existe
+        # Otorgar acceso de lectura a las vistas y tablas de RR. HH. si el rol rrhhconsulta_ia existe
         cur.execute("""
             DO $$
             BEGIN
                 IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rrhhconsulta_ia') THEN
                     GRANT SELECT ON v_marcaciones_detalle, v_empleados_autorizaciones TO rrhhconsulta_ia;
+                    GRANT SELECT ON rrhh_reglas_jornada, rrhh_horarios, rrhh_turnos, rrhh_turno_horarios, rrhh_asignaciones TO rrhhconsulta_ia;
                 END IF;
             END
             $$;
         """)
 
         conn.commit()
-        print("[DB] Estructura, índices y vistas inicializados y migrados correctamente (Multihacienda con áreas específicas).")
+        print("[DB] Estructura, índices, RR.HH., equivalencia de PIN y vistas inicializados correctamente.")
     except Exception:
         conn.rollback()
         raise

@@ -1,1 +1,1 @@
-from views import companias, haciendas, areas, empleados, dispositivos
+from . import areas, companias, dashboard, dispositivos, empleados, reportes, rrhh, sucursales

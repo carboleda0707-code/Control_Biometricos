@@ -1,7 +1,9 @@
-# -*- coding: utf-8 -*-
 import asyncio
+import base64
+import configparser
 from datetime import datetime, timedelta
 import json
+import mimetypes
 import os
 from pathlib import Path
 import subprocess
@@ -10,61 +12,152 @@ import threading
 import streamlit as st
 
 from config import settings
-from db import get_conn, init_db
-from views import areas, companias, dispositivos, empleados, haciendas, reportes
+from db import init_db
+from menu_lateral import render_menu_lateral
+from views import areas, companias, dashboard, dispositivos, empleados, reportes, rrhh, sucursales
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def _cargar_mapa_ini(ruta_str: str, mtime: float) -> dict[str, str]:
+    """Lee un archivo .ini una sola vez mientras no cambie su mtime."""
+    mapa: dict[str, str] = {}
+    ruta = Path(ruta_str)
+    if not ruta.exists():
+        return mapa
+    try:
+        cp = configparser.ConfigParser()
+        cp.read(ruta, encoding="utf-8")
+        for k, v in cp["DEFAULT"].items():
+            if str(v).strip() != "":
+                mapa[k.strip().upper()] = str(v).strip()
+        for sec in cp.sections():
+            for k, v in cp.items(sec):
+                if str(v).strip() != "":
+                    mapa[k.strip().upper()] = str(v).strip()
+    except Exception:
+        pass
+    return mapa
+
+
+def _leer_cfg(clave: str, defecto=None):
+    """Lee configuración desde settings, variables de entorno o config.ini con caché."""
+    if hasattr(settings, clave):
+        val = getattr(settings, clave)
+        if val is not None and str(val).strip() != "":
+            return val
+
+    env_val = os.getenv(clave)
+    if env_val is not None and str(env_val).strip() != "":
+        return env_val
+
+    clave_up = clave.strip().upper()
+    base_dir = Path(str(getattr(settings, "BASE_DIR", "") or Path(__file__).resolve().parent))
+    for ruta_ini in (Path("config.ini"), base_dir / "config.ini"):
+        if ruta_ini.exists():
+            try:
+                mtime = ruta_ini.stat().st_mtime
+            except Exception:
+                mtime = 0.0
+            mapa = _cargar_mapa_ini(str(ruta_ini.resolve()), mtime)
+            if clave_up in mapa:
+                return mapa[clave_up]
+
+    return defecto
+
+
+def _leer_int_cfg(clave: str, defecto: int = 0) -> int:
+    val = _leer_cfg(clave, defecto)
+    try:
+        return int(str(val).strip())
+    except Exception:
+        return defecto
+
+
+def _leer_lista_pg_versions() -> list[str]:
+    raw = str(_leer_cfg("PG_VERSIONS_WIN", "") or "")
+    return [v.strip() for v in raw.split(",") if v.strip()]
+
+
+def _leer_rutas_pg_base() -> list[Path]:
+    raw = str(_leer_cfg("PG_BASE_DIRS_WIN", "") or "")
+    return [Path(p.strip()) for p in raw.split(";") if p.strip()]
+
+
+@st.cache_data(show_spinner=False)
+def _leer_css_cacheado(ruta_str: str, mtime: float) -> str:
+    return Path(ruta_str).read_text(encoding="utf-8")
+
+
+def _inyectar_css_externo(base_dir: Path) -> None:
+    """Carga el archivo CSS configurado en CSS_FILE (o styles.css) e inyecta en Streamlit."""
+    css_cfg = str(_leer_cfg("CSS_FILE", "styles.css") or "styles.css").strip()
+    candidatas = [
+        Path(css_cfg),
+        base_dir / css_cfg,
+        Path(__file__).resolve().parent / css_cfg,
+        Path.cwd() / css_cfg,
+        Path("styles.css"),
+        base_dir / "styles.css",
+    ]
+
+    for ruta in candidatas:
+        if ruta.exists() and ruta.is_file():
+            try:
+                mtime = ruta.stat().st_mtime
+            except Exception:
+                mtime = 0.0
+            css_texto = _leer_css_cacheado(str(ruta.resolve()), mtime)
+            st.markdown(f"<style>\n{css_texto}\n</style>", unsafe_allow_html=True)
+            return
+
+
+@st.cache_data(show_spinner=False)
+def _imagen_data_uri(ruta_str: str, mtime: float) -> str:
+    ruta = Path(ruta_str)
+    mime, _ = mimetypes.guess_type(str(ruta))
+    mime = mime or "image/jpeg"
+    b64 = base64.b64encode(ruta.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _resolver_url_fondo(img_cfg: str, base_dir: Path) -> str:
+    """Devuelve data URI de archivo local o URL directa (http/https) para fondo del banner."""
+    ref = str(img_cfg or "").strip()
+    if not ref:
+        return ""
+    if ref.startswith(("http://", "https://", "data:image/")):
+        return ref
+
+    cfg_dir = Path(str(getattr(settings, "CONFIG_PATH", "") or "")).resolve().parent if getattr(settings, "CONFIG_PATH", "") else None
+    candidatas = [Path(ref)]
+    if not Path(ref).is_absolute():
+        if cfg_dir:
+            candidatas.append(cfg_dir / ref)
+        candidatas.extend([base_dir / ref, Path(__file__).resolve().parent / ref, Path.cwd() / ref])
+
+    for ruta in candidatas:
+        if ruta.exists() and ruta.is_file():
+            try:
+                mtime = ruta.stat().st_mtime
+            except Exception:
+                mtime = 0.0
+            return _imagen_data_uri(str(ruta.resolve()), mtime)
+
+    return ""
+
+
+page_title = str(_leer_cfg("APP_TITLE", ""))
+page_icon = str(_leer_cfg("APP_ICON", ""))
 
 st.set_page_config(
-    page_title="Control Biométrico Bananeras",
-    page_icon="🍌",
+    page_title=page_title or "Panel Biométrico",
+    page_icon=page_icon or "🏢",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-# Estilos minimalistas, bajando el contenido aprox. 1 línea y manteniendo letra normal/compacta
-st.markdown(
-    """
-    <style>
-        .block-container {
-            padding-top: 1.15rem !important;
-            padding-bottom: 1rem !important;
-        }
-        div[data-testid="stVerticalBlock"] > div {
-            gap: 0.45rem;
-        }
-        hr {
-            margin-top: 0.35rem !important;
-            margin-bottom: 0.45rem !important;
-        }
-        h1 {
-            font-size: 1.4rem !important;
-            font-weight: 600 !important;
-            margin-top: 0 !important;
-            margin-bottom: 0.15rem !important;
-            line-height: 1.2 !important;
-        }
-        h2, .stSubheader {
-            font-size: 1.05rem !important;
-            font-weight: 600 !important;
-            margin-top: 0.25rem !important;
-            margin-bottom: 0.25rem !important;
-        }
-        h3 {
-            font-size: 0.95rem !important;
-            font-weight: 600 !important;
-        }
-        p, label, .stMarkdown, .stCaption, div[data-testid="stText"] {
-            font-size: 0.85rem !important;
-        }
-        div[data-testid="stSidebar"] .block-container {
-            padding-top: 0.95rem !important;
-        }
-        div[data-testid="stSidebar"] h1 {
-            font-size: 1.15rem !important;
-        }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+base_dir_cfg = Path(str(_leer_cfg("BASE_DIR", "") or Path(__file__).resolve().parent))
+_inyectar_css_externo(base_dir_cfg)
 
 
 @st.cache_resource
@@ -74,14 +167,22 @@ def bootstrap_db():
 
 
 def _carpeta_respaldos() -> Path:
-    carpeta_cfg = os.getenv("BACKUP_DIR", "").strip()
-    ruta = Path(carpeta_cfg) if carpeta_cfg else Path(settings.BASE_DIR) / "respaldos"
+    carpeta_cfg = str(_leer_cfg("BACKUP_DIR", "") or "").strip()
+    base_dir = Path(str(_leer_cfg("BASE_DIR", "") or Path(__file__).resolve().parent))
+    subcarpeta = str(_leer_cfg("BACKUP_SUBDIR", "") or "").strip()
+    if carpeta_cfg:
+        ruta = Path(carpeta_cfg)
+    elif subcarpeta:
+        ruta = base_dir / subcarpeta
+    else:
+        ruta = base_dir
     ruta.mkdir(parents=True, exist_ok=True)
     return ruta
 
 
 def _archivo_programacion() -> Path:
-    return _carpeta_respaldos() / "programacion_respaldo.json"
+    nombre_prog = str(_leer_cfg("BACKUP_SCHEDULE_FILE", "") or "").strip()
+    return _carpeta_respaldos() / (nombre_prog or "programacion_respaldo.json")
 
 
 def _cargar_programacion() -> dict:
@@ -110,15 +211,14 @@ def _guardar_programacion(data: dict) -> None:
 
 
 def _binario_pg(nombre_binario: str) -> str:
-    pg_bin = os.getenv("PG_BIN_DIR", "").strip()
+    pg_bin = str(_leer_cfg("PG_BIN_DIR", "") or "").strip()
     if pg_bin:
         for candidato in (Path(pg_bin) / f"{nombre_binario}.exe", Path(pg_bin) / nombre_binario):
             if candidato.exists():
                 return str(candidato)
 
-    # Prioriza instalaciones recientes de PostgreSQL en Windows (18, 17, 16...) frente a versiones antiguas en PATH
-    for ver in ("18", "17", "16", "15", "14"):
-        for base_dir in (Path(r"C:\Program Files\PostgreSQL"), Path(r"C:\Program Files (x86)\PostgreSQL")):
+    for ver in _leer_lista_pg_versions():
+        for base_dir in _leer_rutas_pg_base():
             candidato_win = base_dir / ver / "bin" / f"{nombre_binario}.exe"
             if candidato_win.exists():
                 return str(candidato_win)
@@ -140,27 +240,34 @@ def _limpiar_dumps_vacios() -> int:
 
 
 def ejecutar_pg_dump() -> dict:
+    db_name = str(_leer_cfg("DB_NAME", ""))
+    db_host = str(_leer_cfg("DB_HOST", ""))
+    db_port = str(_leer_cfg("DB_PORT", ""))
+    db_user = str(_leer_cfg("DB_USER", ""))
+    db_pass = _leer_cfg("DB_PASSWORD", "")
+    timeout_sec = _leer_int_cfg("PG_CMD_TIMEOUT", 300)
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    nombre_archivo = f"{settings.DB_NAME}_{timestamp}.dump"
+    nombre_archivo = f"{db_name}_{timestamp}.dump"
     destino = _carpeta_respaldos() / nombre_archivo
 
     env = os.environ.copy()
-    if settings.DB_PASSWORD:
-        env["PGPASSWORD"] = settings.DB_PASSWORD
+    if db_pass:
+        env["PGPASSWORD"] = str(db_pass)
 
     cmd = [
         _binario_pg("pg_dump"),
-        "-h", str(settings.DB_HOST),
-        "-p", str(settings.DB_PORT),
-        "-U", str(settings.DB_USER),
+        "-h", db_host,
+        "-p", db_port,
+        "-U", db_user,
         "-Fc",
         "-b",
         "-f", str(destino),
-        str(settings.DB_NAME),
+        db_name,
     ]
 
     try:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_sec)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or "Error ejecutando pg_dump")
 
@@ -183,6 +290,13 @@ def ejecutar_pg_dump() -> dict:
 
 
 def ejecutar_pg_restore(nombre_archivo: str) -> dict:
+    db_name = str(_leer_cfg("DB_NAME", ""))
+    db_host = str(_leer_cfg("DB_HOST", ""))
+    db_port = str(_leer_cfg("DB_PORT", ""))
+    db_user = str(_leer_cfg("DB_USER", ""))
+    db_pass = _leer_cfg("DB_PASSWORD", "")
+    timeout_sec = _leer_int_cfg("PG_CMD_TIMEOUT", 300)
+
     base = _carpeta_respaldos().resolve()
     archivo_resuelto = (base / Path(nombre_archivo).name).resolve()
 
@@ -193,21 +307,21 @@ def ejecutar_pg_restore(nombre_archivo: str) -> dict:
         raise ValueError("El archivo de respaldo seleccionado está vacío (0 KB) y no puede restaurarse.")
 
     env = os.environ.copy()
-    if settings.DB_PASSWORD:
-        env["PGPASSWORD"] = settings.DB_PASSWORD
+    if db_pass:
+        env["PGPASSWORD"] = str(db_pass)
 
     cmd = [
         _binario_pg("pg_restore"),
-        "-h", str(settings.DB_HOST),
-        "-p", str(settings.DB_PORT),
-        "-U", str(settings.DB_USER),
-        "-d", str(settings.DB_NAME),
+        "-h", db_host,
+        "-p", db_port,
+        "-U", db_user,
+        "-d", db_name,
         "--clean",
         "--if-exists",
         str(archivo_resuelto),
     ]
 
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_sec)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or "Error ejecutando pg_restore")
 
@@ -238,6 +352,7 @@ def _paso_worker_respaldo() -> None:
 
 
 async def worker_respaldo_programado() -> None:
+    intervalo = max(_leer_int_cfg("BACKUP_POLL_SECONDS", 20), 5)
     while True:
         try:
             _paso_worker_respaldo()
@@ -246,7 +361,7 @@ async def worker_respaldo_programado() -> None:
             prog["habilitado"] = False
             prog["ultimo_estado"] = f"Error (auto-pausado): {e}"
             _guardar_programacion(prog)
-        await asyncio.sleep(20)
+        await asyncio.sleep(intervalo)
 
 
 @st.cache_resource
@@ -261,74 +376,10 @@ def iniciar_worker_respaldo() -> bool:
     return True
 
 
-def verificar_conexion_db() -> tuple[bool, str]:
-    """Valida conexión activa a PostgreSQL sin exponer credenciales sensibles."""
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute("SELECT 1;")
-        cur.fetchone()
-        cur.close()
-        return True, "Conectada"
-    except Exception as exc:
-        return False, str(exc)
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-
-def _obtener_resumen_dashboard() -> dict:
-    """Obtiene conteos rápidos del sistema si la BD está conectada."""
-    resumen = {
-        "companias": 0,
-        "haciendas": 0,
-        "empleados": 0,
-        "dispositivos": 0,
-        "marcaciones_hoy": 0,
-        "errores": [],
-    }
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-
-        consultas = [
-            ("companias", "SELECT COUNT(*) FROM companias;"),
-            ("haciendas", "SELECT COUNT(*) FROM empacadoras WHERE activa = TRUE;"),
-            ("empleados", "SELECT COUNT(*) FROM empleados WHERE activo = TRUE;"),
-            ("dispositivos", "SELECT COUNT(*) FROM dispositivos;"),
-            ("marcaciones_hoy", "SELECT COUNT(*) FROM marcaciones WHERE fecha_hora::date = CURRENT_DATE;"),
-        ]
-        for clave, sql in consultas:
-            try:
-                cur.execute(sql)
-                resumen[clave] = int(cur.fetchone()[0] or 0)
-            except Exception as exc_q:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                resumen["errores"].append(f"{clave}: {exc_q}")
-
-        cur.close()
-    except Exception as exc_c:
-        resumen["errores"].append(f"conexion: {exc_c}")
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-    return resumen
-
-
 def _render_respaldos_y_restauracion() -> None:
+    db_name = str(_leer_cfg("DB_NAME", ""))
     st.title("Copia de Seguridad y Restauración")
-    st.caption(f"Base de datos: {settings.DB_NAME} | Binario: {_binario_pg('pg_dump')} | Carpeta: {_carpeta_respaldos()}")
+    st.caption(f"Base de datos: {db_name} | Binario: {_binario_pg('pg_dump')} | Carpeta: {_carpeta_respaldos()}")
 
     prog = _cargar_programacion()
     col_izq, col_der = st.columns(2)
@@ -346,7 +397,7 @@ def _render_respaldos_y_restauracion() -> None:
                 pass
 
         fecha_sel = st.date_input("Fecha de respaldo", value=fecha_defecto, key="respaldo_fecha")
-        hora_sel = st.time_input("Hora de respaldo (Ej. 14:00)", value=hora_defecto, key="respaldo_hora")
+        hora_sel = st.time_input("Hora de respaldo", value=hora_defecto, key="respaldo_hora")
         repetir_sem = st.checkbox(
             "Repetir cada semana en el mismo día y hora",
             value=bool(prog.get("repetir_semanal")),
@@ -433,88 +484,57 @@ def _render_respaldos_y_restauracion() -> None:
 bootstrap_db()
 iniciar_worker_respaldo()
 
-modo_hibrido = bool(getattr(settings, "RAILWAY_ENABLED", False))
-heartbeat_seg = int(getattr(settings, "PUSH_HEARTBEAT_SEGUNDOS", 300))
-
-# Menú lateral estructurado (contraíble y expandible desde el control nativo de Streamlit)
-st.sidebar.title("BioControl Bananeras")
-st.sidebar.caption("Modo Híbrido (Local + Nube)" if modo_hibrido else "Sistema Autónomo Local (LAN/VLAN)")
-st.sidebar.divider()
-
-menu = st.sidebar.radio(
-    "Navegación Principal:",
-    [
-        "Dashboard General",
-        "Mantenimiento de Compañías",
-        "Haciendas Empacadoras",
-        "Áreas y Departamentos",
-        "Gestión de Empleados",
-        "Dispositivos Biométricos",
-        "Reportes y Auditoría",
-        "Copia de Seguridad / Restaurar",
-    ],
+menu = render_menu_lateral(
+    page_title=page_title,
+    base_dir=base_dir_cfg,
 )
 
-st.sidebar.divider()
-st.sidebar.caption("Estado de Conexión")
+banner_img_cfg = _leer_cfg("BANNER_IMG", "") or _leer_cfg("BANNER_IMG_URL", "")
+banner_url = _resolver_url_fondo(banner_img_cfg, base_dir_cfg)
+banner_titulo = str(_leer_cfg("BANNER_TITULO", "") or "").strip()
+banner_sub = str(_leer_cfg("BANNER_SUBTITULO", "") or "").strip()
+banner_s1 = str(_leer_cfg("BANNER_SLOGAN_1", "") or "").strip()
+banner_s2 = str(_leer_cfg("BANNER_SLOGAN_2", "") or "").strip()
+banner_s3 = str(_leer_cfg("BANNER_SLOGAN_DESTACADO", "") or "").strip()
 
-if "db_status" not in st.session_state:
-    st.session_state.db_status = verificar_conexion_db()
-
-if st.sidebar.button("Reprobar conexión", use_container_width=True):
-    st.session_state.db_status = verificar_conexion_db()
-
-db_ok, db_detalle = st.session_state.db_status
-
-if db_ok:
-    st.sidebar.success(f"BD Conectada ({settings.DB_NAME})")
-else:
-    st.sidebar.error("BD Sin conexión")
-    st.sidebar.caption(f"Detalle: {db_detalle}")
-
-st.sidebar.markdown(
-    f"""
-    **Host/Puerto:** `{settings.DB_HOST}:{settings.DB_PORT}`  
-    **Base de datos:** `{settings.DB_NAME}`  
-    **Usuario:** `{settings.DB_USER}`  
-    **Puerto servicio:** `{settings.SERVER_PORT}`  
-    **Réplica nube:** `{"Activa" if modo_hibrido else "Desactivada"}`  
-    **Heartbeat PUSH:** `{heartbeat_seg}s`
-    """
-)
+if banner_url or banner_titulo or banner_sub or banner_s1 or banner_s2 or banner_s3:
+    bg_style = f'style="background-image: url(\'{banner_url}\');"' if banner_url else ""
+    linea_s1_s2 = "<br>".join([p for p in (banner_s1, banner_s2) if p])
+    st.markdown(
+        f"""
+        <div class="bc-hero-banner">
+            <div class="bc-hero-bg" {bg_style}></div>
+            <div class="bc-hero-shade"></div>
+            <div class="bc-hero-left">
+                <div class="bc-hero-title">{banner_titulo}</div>
+                <div class="bc-hero-sub">{banner_sub}</div>
+            </div>
+            <div class="bc-hero-right">
+                <div class="bc-hero-slogan">{linea_s1_s2}</div>
+                <div class="bc-hero-slogan-accent">{banner_s3}</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 if menu == "Dashboard General":
-    st.title("Panel de Control")
-    st.caption("Resumen operativo de compañías, haciendas, personal, dispositivos ZKTeco y marcaciones del día.")
-
-    if db_ok:
-        datos_dash = _obtener_resumen_dashboard()
-        k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("Compañías", datos_dash["companias"])
-        k2.metric("Haciendas Activas", datos_dash["haciendas"])
-        k3.metric("Empleados Activos", datos_dash["empleados"])
-        k4.metric("Biométricos", datos_dash["dispositivos"])
-        k5.metric("Marcaciones Hoy", datos_dash["marcaciones_hoy"])
-
-        if datos_dash["errores"]:
-            st.error("Errores en consultas del dashboard:\n" + "\n".join(datos_dash["errores"]))
-
-        st.divider()
-        st.caption("Seleccione una opción del menú lateral para gestionar catálogos, sincronizar relojes o auditar reportes.")
-    else:
-        st.warning("La base de datos no está conectada en este momento. Revise el estado en la barra lateral.")
+    dashboard.render(base_dir=base_dir_cfg)
 
 elif menu == "Mantenimiento de Compañías":
     companias.render()
 
-elif menu == "Haciendas Empacadoras":
-    haciendas.render()
+elif menu == "Gestión de Sucursales":
+    sucursales.render()
 
 elif menu == "Áreas y Departamentos":
     areas.render()
 
 elif menu == "Gestión de Empleados":
     empleados.render()
+
+elif menu == "RR. HH., Horarios y Turnos":
+    rrhh.render()
 
 elif menu == "Dispositivos Biométricos":
     dispositivos.render()

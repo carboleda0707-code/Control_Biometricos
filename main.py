@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 from typing import Any, List, Optional
+import urllib.request
 
 import anthropic
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -75,8 +76,8 @@ def _actualizar_ultima_conexion(cur, sn: str | None) -> None:
         cur.execute("UPDATE dispositivos SET ultima_conexion = NOW() WHERE sn = %s;", (sn_clean,))
 
 
-def _asegurar_tabla_comandos(cur) -> None:
-    """Crea la tabla e índice de cola de comandos ADMS si aún no existen."""
+def _asegurar_tablas_adms(cur) -> None:
+    """Crea las tablas e índices necesarios para ADMS y biometría si aún no existen."""
     cur.execute("""
         CREATE TABLE IF NOT EXISTS comandos_adms (
             id SERIAL PRIMARY KEY,
@@ -93,10 +94,25 @@ def _asegurar_tabla_comandos(cur) -> None:
         CREATE INDEX IF NOT EXISTS idx_comandos_adms_sn_estado
         ON comandos_adms (sn, estado, id);
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS biometria_empleados (
+            id SERIAL PRIMARY KEY,
+            pin_empleado VARCHAR(32) NOT NULL,
+            tipo VARCHAR(16) NOT NULL,
+            sn_dispositivo VARCHAR(64),
+            clave_biometria VARCHAR(128) NOT NULL DEFAULT 'default',
+            creado_en TIMESTAMP NOT NULL DEFAULT NOW(),
+            actualizado_en TIMESTAMP NOT NULL DEFAULT NOW()
+        );
+    """)
+    cur.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_biometria_empleado_item
+        ON biometria_empleados (pin_empleado, tipo, COALESCE(sn_dispositivo, ''), clave_biometria);
+    """)
 
 
 def _preparar_entorno_adms(cur, sn: str | None) -> str | None:
-    _asegurar_tabla_comandos(cur)
+    _asegurar_tablas_adms(cur)
     sn_clean = _limpiar_sn(sn)
     _actualizar_ultima_conexion(cur, sn_clean)
     return sn_clean
@@ -123,7 +139,7 @@ def encolar_comando_usuario_adms(
     encolados = 0
     try:
         with db_cursor(autocommit=True) as cur:
-            _asegurar_tabla_comandos(cur)
+            _asegurar_tablas_adms(cur)
             for emp_id, area in permisos_hacienda_area or []:
                 area_clean = str(area or "").strip()
                 if emp_id is None or not area_clean:
@@ -167,6 +183,42 @@ def _extraer_usuario_adms(linea: str) -> tuple[str | None, str]:
     return m_pin.group(1).strip(), (m_name.group(1).strip() if m_name else "")
 
 
+def _extraer_biometria_adms(linea: str, query_o_tabla: str) -> tuple[str | None, str, str]:
+    """
+    Detecta si una línea o petición ADMS corresponde a huella o rostro.
+    Devuelve (pin_raw, tipo ['HUELLA'|'ROSTRO'], clave_biometria) o (None, '', '').
+    """
+    texto_line = str(linea or "").strip()
+    ctx = f"{query_o_tabla} {texto_line}".upper()
+
+    if "ATTLOG" in ctx and "PIN=" not in texto_line.upper() and "\t" in texto_line:
+        return None, "", ""
+
+    es_rostro = any(k in ctx for k in ("FACE", "ROSTRO", "USERPIC", "BIOPHOTO", "FACE_TMP", "TYPE=9"))
+    es_huella = any(k in ctx for k in ("FP", "FINGER", "HUELLA", "TEMPLATE", "BIODATA", "TYPE=1", "TYPE=2"))
+
+    if not es_rostro and not es_huella:
+        return None, "", ""
+
+    m_pin = re.search(r"(?:^|[\s\t;])PIN=([^\t\r\n;]+)", texto_line, re.IGNORECASE)
+    if not m_pin:
+        m_pin = re.search(r"(?:^|[\s\t;])USERID=([^\t\r\n;]+)", texto_line, re.IGNORECASE)
+    if not m_pin:
+        return None, "", ""
+
+    pin_raw = m_pin.group(1).strip()
+    tipo_bio = "ROSTRO" if es_rostro else "HUELLA"
+
+    clave_partes = []
+    for campo in ("FID", "FINGERID", "NO", "INDEX", "TYPE", "SIZE", "VALID"):
+        m_c = re.search(rf"(?:^|[\s\t;]){campo}=([^\t\r\n;]+)", texto_line, re.IGNORECASE)
+        if m_c:
+            clave_partes.append(f"{campo.upper()}={m_c.group(1).strip()}")
+
+    clave_bio = "|".join(clave_partes) if clave_partes else texto_line[:80]
+    return pin_raw, tipo_bio, clave_bio
+
+
 def _guardar_empleado_desde_reloj(
     cur,
     pin_raw: str,
@@ -206,6 +258,28 @@ def _guardar_empleado_desde_reloj(
             VALUES (%s, %s, %s)
             ON CONFLICT DO NOTHING;
         """, (pin_maestro, empacadora_id, area))
+
+
+def _guardar_biometria_desde_reloj(
+    cur,
+    pin_raw: str,
+    tipo_bio: str,
+    clave_bio: str,
+    sn: str | None,
+    mapa_pin_existente: dict[str, str],
+) -> None:
+    """Registra o actualiza una plantilla de huella o rostro enviada por el reloj."""
+    pin_norm = _normalizar_pin(pin_raw)
+    if not pin_norm or pin_norm == "0":
+        return
+
+    pin_maestro = mapa_pin_existente.get(pin_norm, pin_norm)
+    cur.execute("""
+        INSERT INTO biometria_empleados (pin_empleado, tipo, sn_dispositivo, clave_biometria)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (pin_empleado, tipo, COALESCE(sn_dispositivo, ''), clave_biometria)
+        DO UPDATE SET actualizado_en = NOW();
+    """, (pin_maestro, tipo_bio, sn, clave_bio))
 
 
 def _confirmar_comandos_desde_texto(cur, sn: str | None, texto: str) -> None:
@@ -361,6 +435,56 @@ async def worker_respaldo_programado() -> None:
 
 
 # ==============================================================================
+# VERIFICACIÓN Y DESCARGA AUTOMÁTICA DE MODELO OLLAMA EN SEGUNDO PLANO
+# ==============================================================================
+def _modelo_ollama_instalado(base_url: str, modelo: str) -> bool:
+    try:
+        req = urllib.request.Request(f"{base_url.rstrip('/')}/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        objetivo = modelo.strip().lower()
+        for m in data.get("models") or []:
+            nombre = str(m.get("name") or m.get("model") or "").strip().lower()
+            if nombre == objetivo or nombre.startswith(f"{objetivo}:"):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _asegurar_modelo_ollama_en_fondo() -> None:
+    if not getattr(settings, "OLLAMA_ENABLED", True) or not getattr(settings, "OLLAMA_AUTO_PULL", True):
+        return
+
+    base_url = str(getattr(settings, "OLLAMA_BASE_URL", "http://127.0.0.1:11434")).strip().rstrip("/")
+    modelo = str(getattr(settings, "OLLAMA_MODEL", "qwen2.5:3b")).strip()
+    if not modelo:
+        return
+
+    def _worker():
+        try:
+            if _modelo_ollama_instalado(base_url, modelo):
+                print(f"[OLLAMA] Modelo '{modelo}' listo en {base_url}.")
+                return
+
+            print(f"[OLLAMA] Modelo '{modelo}' no encontrado. Descargando automáticamente...")
+            payload = json.dumps({"name": modelo, "stream": False}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/api/pull",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=1800) as resp:
+                resp.read()
+            print(f"[OLLAMA] Descarga completada para '{modelo}'.")
+        except Exception as exc:
+            print(f"[OLLAMA AUTO-PULL] No se pudo verificar/descargar '{modelo}': {exc}")
+
+    threading.Thread(target=_worker, name="hilo-ollama-pull", daemon=True).start()
+
+
+# ==============================================================================
 # RÉPLICA A RAILWAY (Bajo demanda vía /api/replicar-bd o bucle opcional)
 # ==============================================================================
 def _iniciar_replicador_railway() -> None:
@@ -384,10 +508,11 @@ def startup():
     init_db()
     try:
         with db_cursor(autocommit=True) as cur:
-            _asegurar_tabla_comandos(cur)
+            _asegurar_tablas_adms(cur)
     except Exception as e:
-        print(f"[DB] Error asegurando comandos_adms: {e}")
+        print(f"[DB] Error asegurando tablas ADMS/biometría: {e}")
 
+    _asegurar_modelo_ollama_en_fondo()
     _iniciar_replicador_railway()
 
     try:
@@ -498,6 +623,22 @@ async def adms_receive_data(request: Request, SN: str = Query(...), table: str =
                 for line in raw_text.splitlines():
                     linea_limpia = line.strip()
                     if not linea_limpia:
+                        continue
+
+                    pin_bio, tipo_bio, clave_bio = _extraer_biometria_adms(
+                        linea_limpia, f"{table} {query_str}"
+                    )
+                    if pin_bio and tipo_bio:
+                        try:
+                            cur.execute("SAVEPOINT sp_biometria_adms;")
+                            _guardar_biometria_desde_reloj(
+                                cur, pin_bio, tipo_bio, clave_bio, sn_clean, mapa_pin_existente
+                            )
+                            cur.execute("RELEASE SAVEPOINT sp_biometria_adms;")
+                            print(f"[ADMS BIO] {tipo_bio} PIN={pin_bio} desde SN={sn_clean}")
+                        except Exception as e:
+                            cur.execute("ROLLBACK TO SAVEPOINT sp_biometria_adms;")
+                            print(f"[ADMS ERROR] Biometría PIN={pin_bio}: {e}")
                         continue
 
                     if es_tabla_usuarios or ("PIN=" in linea_limpia and not es_attlog):

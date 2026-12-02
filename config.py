@@ -35,6 +35,14 @@ class Settings:
             os.getenv("EMPRESA_NOMBRE")
             or self._get("DEFAULT", "EMPRESA_NOMBRE", "")
         ).strip()
+        self.AUTOR = self._get("DEFAULT", "AUTOR", "").strip()
+        self.WHATSAPP_AUTOR = self._get("DEFAULT", "WHATSAPP_AUTOR", "").strip()
+        self.LOGO_AUTOR = self._resolver_archivo_local(
+            self._get("DEFAULT", "LOGO_AUTOR", "logo_autor.jpg")
+        )
+        self.LOGO_HUELLA = self._resolver_archivo_local(
+            self._get("DEFAULT", "logo_huella", "logo_huella.jpg")
+        )
 
         self.SERVER_HOST = self._get("SERVER", "HOST", "0.0.0.0")
         self.SERVER_PORT = self._get_int("SERVER", "PORT", 8081)
@@ -123,11 +131,81 @@ class Settings:
             or self._get("DEFAULT", "ANTHROPIC_API_KEY", "")
         )
 
+        # Configuración de IA local con Ollama
+        env_ollama_enabled = os.getenv("OLLAMA_ENABLED", "").strip()
+        if env_ollama_enabled:
+            self.OLLAMA_ENABLED = env_ollama_enabled.lower() in ("1", "true", "yes", "si", "on")
+        else:
+            self.OLLAMA_ENABLED = self._get_bool("OLLAMA", "ENABLED", True)
+
+        self.OLLAMA_BASE_URL = (
+            os.getenv("OLLAMA_BASE_URL")
+            or self._get("OLLAMA", "BASE_URL", "http://localhost:11434")
+        ).strip().rstrip("/")
+        self.OLLAMA_MODEL = (
+            os.getenv("OLLAMA_MODEL")
+            or self._get("OLLAMA", "MODEL", "qwen2.5:3b")
+        ).strip()
+        raw_ollama_timeout = (
+            os.getenv("OLLAMA_TIMEOUT_SEC")
+            or str(self._get_int("OLLAMA", "TIMEOUT_SEC", 120))
+        )
+        try:
+            self.OLLAMA_TIMEOUT_SEC = max(5, int(raw_ollama_timeout))
+        except ValueError:
+            self.OLLAMA_TIMEOUT_SEC = 120
+
+        env_ollama_auto_pull = os.getenv("OLLAMA_AUTO_PULL", "").strip()
+        if env_ollama_auto_pull:
+            self.OLLAMA_AUTO_PULL = env_ollama_auto_pull.lower() in ("1", "true", "yes", "si", "on")
+        else:
+            self.OLLAMA_AUTO_PULL = self._get_bool("OLLAMA", "AUTO_PULL", True)
+
         codigos_str = self._get("EMPACADORAS", "CODIGOS", "EMP01,EMP02,EMP03,EMP04,EMP05")
         self.CODIGOS_EMPACADORAS = [c.strip() for c in codigos_str.split(",") if c.strip()]
 
         self.COMEDOR_INICIO = self._get("COMEDOR", "HORA_INICIO", "11:00:00")
         self.COMEDOR_FIN = self._get("COMEDOR", "HORA_FIN", "14:00:00")
+
+        # Configuración de UI y archivos de banner locales
+        self.CSS_FILE = self._resolver_archivo_local(
+            self._get("UI", "CSS_FILE", "styles_3.css")
+        )
+        self.BANNER_IMG = self._resolver_archivo_local(
+            self._get("UI", "BANNER_IMG", "banner.jpg")
+        )
+        self.BANNER_TITULO = self._get("UI", "BANNER_TITULO", "Bienvenido(a)")
+        self.BANNER_SUBTITULO = self._get("UI", "BANNER_SUBTITULO", "Control inteligente de tu equipo")
+        self.BANNER_SLOGAN_1 = self._get("UI", "BANNER_SLOGAN_1", "Presencia en")
+        self.BANNER_SLOGAN_2 = self._get("UI", "BANNER_SLOGAN_2", "múltiples localidades,")
+        self.BANNER_SLOGAN_DESTACADO = self._get("UI", "BANNER_SLOGAN_DESTACADO", "una sola plataforma")
+
+        self.EMPLEADOS_BANNER_IMG = self._resolver_archivo_local(
+            self._get("UI", "EMPLEADOS_BANNER_IMG", "")
+        ) or self.BANNER_IMG
+        self.EMPLEADOS_BANNER_TITULO = self._get("UI", "EMPLEADOS_BANNER_TITULO", "")
+        self.EMPLEADOS_BANNER_SUBTITULO = self._get("UI", "EMPLEADOS_BANNER_SUBTITULO", "")
+        self.EMPLEADOS_BANNER_SLOGAN_1 = self._get("UI", "EMPLEADOS_BANNER_SLOGAN_1", "")
+        self.EMPLEADOS_BANNER_SLOGAN_2 = self._get("UI", "EMPLEADOS_BANNER_SLOGAN_2", "")
+        self.EMPLEADOS_BANNER_SLOGAN_DESTACADO = self._get("UI", "EMPLEADOS_BANNER_SLOGAN_DESTACADO", "")
+
+    def _resolver_archivo_local(self, ruta_o_nombre: str) -> str:
+        """Resuelve una ruta local relativa respecto a la carpeta de config.ini o BASE_DIR."""
+        val = str(ruta_o_nombre or "").strip()
+        if not val:
+            return ""
+        if os.path.isabs(val):
+            return val
+        cfg_dir = os.path.dirname(os.path.abspath(self.CONFIG_PATH))
+        candidatos = [
+            os.path.join(cfg_dir, val),
+            os.path.join(self.BASE_DIR, val),
+            os.path.join(os.getcwd(), val),
+        ]
+        for cand in candidatos:
+            if os.path.exists(cand):
+                return cand
+        return os.path.join(cfg_dir, val)
 
     def _get(self, section, key, default):
         try:

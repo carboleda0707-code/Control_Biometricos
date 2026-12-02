@@ -1,8 +1,9 @@
-# -*- coding: utf-8 -*-
 from datetime import date
 import math
 import pandas as pd
 import streamlit as st
+from services.asistente_ollama import render_asistente_ollama
+from excel_engine import generar_excel_reporte_df
 from db import get_conn
 
 PAGE_SIZE = 10
@@ -121,11 +122,15 @@ def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
                 pin,
                 colaborador,
                 hacienda,
+                departamento,
+                cargo,
                 area,
                 dispositivo_sn,
                 total_marcas,
                 primera_marca::text AS primera_marca,
                 ultima_marca::text AS ultima_marca,
+                gracia_entrada_min,
+                gracia_salida_min,
                 CASE
                     WHEN sin_registro_maestro THEN 'Marcación sin registro (PIN desconocido)'
                     WHEN MOD(total_marcas, 2) <> 0 THEN 'Marcación impar (falta entrada o salida)'
@@ -143,11 +148,15 @@ def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
                 e.pin,
                 e.nombres AS colaborador,
                 emp.nombre AS hacienda,
+                COALESCE(dept.nombre, 'Sin departamento') AS departamento,
+                COALESCE(cg.nombre, 'Sin cargo') AS cargo,
                 eh.area_autorizada AS area,
                 'Sin marcación en el día'::text AS dispositivo_sn,
                 0::bigint AS total_marcas,
                 NULL::text AS primera_marca,
                 NULL::text AS ultima_marca,
+                COALESCE(reg.tolerancia_entrada_min, 0) AS gracia_entrada_min,
+                COALESCE(reg.tolerancia_salida_min, 0) AS gracia_salida_min,
                 'Activo sin marcación'::text AS incidencia
             FROM fechas f
             CROSS JOIN empleados e
@@ -155,12 +164,41 @@ def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
                 ON e.pin = eh.pin_empleado
             JOIN empacadoras emp
                 ON eh.empacadora_id = emp.id
+            LEFT JOIN departamentos dept
+                ON e.departamento_id = dept.id
+            LEFT JOIN cargos cg
+                ON e.cargo_id = cg.id
+            LEFT JOIN LATERAL (
+                SELECT rj.tolerancia_entrada_min, rj.tolerancia_salida_min
+                FROM rrhh_asignaciones asig
+                LEFT JOIN rrhh_turnos tur ON asig.turno_id = tur.id
+                LEFT JOIN rrhh_reglas_jornada rj
+                    ON COALESCE(asig.regla_id, tur.regla_id) = rj.id
+                WHERE asig.activo = TRUE
+                  AND f.fecha >= asig.vigente_desde
+                  AND (asig.vigente_hasta IS NULL OR f.fecha <= asig.vigente_hasta)
+                  AND (
+                      (asig.ambito = 'EMPLEADO' AND asig.pin_empleado = e.pin)
+                      OR (asig.ambito = 'CARGO' AND asig.cargo_id = e.cargo_id)
+                      OR (asig.ambito = 'DEPARTAMENTO' AND asig.departamento_id = e.departamento_id)
+                  )
+                ORDER BY
+                    CASE asig.ambito
+                        WHEN 'EMPLEADO' THEN 1
+                        WHEN 'CARGO' THEN 2
+                        WHEN 'DEPARTAMENTO' THEN 3
+                        ELSE 9
+                    END ASC,
+                    asig.prioridad ASC,
+                    asig.id DESC
+                LIMIT 1
+            ) reg ON TRUE
             WHERE {" AND ".join(filtros_ausencias)}
               AND NOT EXISTS (
                   SELECT 1
                   FROM marcaciones m
                   WHERE m.fecha_hora::date = f.fecha
-                    AND LTRIM(TRIM(m.pin_empleado), '0') = LTRIM(TRIM(e.pin), '0')
+                    AND fn_resolver_empleado_pin(m.pin_empleado) = e.pin
               )
         """)
         params_finales.extend(params_ausencias)
@@ -179,19 +217,53 @@ def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
                 COALESCE(e.nombres, 'Desconocido / Sin Registro') AS colaborador,
                 COALESCE(emp.nombre, 'Sin Hacienda') AS hacienda,
                 COALESCE(emp.id, e.empacadora_id) AS hacienda_id,
+                COALESCE(dept.nombre, 'Sin departamento') AS departamento,
+                COALESCE(cg.nombre, 'Sin cargo') AS cargo,
                 COALESCE(d.rol, e.area, 'Sin Área') AS area,
                 COALESCE(CONCAT(d.nombre, ' (', m.sn_dispositivo, ')'), m.sn_dispositivo) AS dispositivo_sn,
                 COUNT(*) AS total_marcas,
                 MIN(m.fecha_hora) AS primera_marca,
                 MAX(m.fecha_hora) AS ultima_marca,
+                COALESCE(reg.tolerancia_entrada_min, 0) AS gracia_entrada_min,
+                COALESCE(reg.tolerancia_salida_min, 0) AS gracia_salida_min,
                 (e.pin IS NULL) AS sin_registro_maestro
             FROM marcaciones m
             LEFT JOIN empleados e
-                ON LTRIM(TRIM(m.pin_empleado), '0') = LTRIM(TRIM(e.pin), '0')
+                ON e.pin = fn_resolver_empleado_pin(m.pin_empleado)
+            LEFT JOIN departamentos dept
+                ON e.departamento_id = dept.id
+            LEFT JOIN cargos cg
+                ON e.cargo_id = cg.id
             LEFT JOIN dispositivos d
                 ON m.sn_dispositivo = d.sn
             LEFT JOIN empacadoras emp
                 ON COALESCE(d.empacadora_id, e.empacadora_id) = emp.id
+            LEFT JOIN LATERAL (
+                SELECT rj.tolerancia_entrada_min, rj.tolerancia_salida_min
+                FROM rrhh_asignaciones asig
+                LEFT JOIN rrhh_turnos tur ON asig.turno_id = tur.id
+                LEFT JOIN rrhh_reglas_jornada rj
+                    ON COALESCE(asig.regla_id, tur.regla_id) = rj.id
+                WHERE e.pin IS NOT NULL
+                  AND asig.activo = TRUE
+                  AND m.fecha_hora::date >= asig.vigente_desde
+                  AND (asig.vigente_hasta IS NULL OR m.fecha_hora::date <= asig.vigente_hasta)
+                  AND (
+                      (asig.ambito = 'EMPLEADO' AND asig.pin_empleado = e.pin)
+                      OR (asig.ambito = 'CARGO' AND asig.cargo_id = e.cargo_id)
+                      OR (asig.ambito = 'DEPARTAMENTO' AND asig.departamento_id = e.departamento_id)
+                  )
+                ORDER BY
+                    CASE asig.ambito
+                        WHEN 'EMPLEADO' THEN 1
+                        WHEN 'CARGO' THEN 2
+                        WHEN 'DEPARTAMENTO' THEN 3
+                        ELSE 9
+                    END ASC,
+                    asig.prioridad ASC,
+                    asig.id DESC
+                LIMIT 1
+            ) reg ON TRUE
             WHERE m.fecha_hora::date BETWEEN %s::date AND %s::date
             GROUP BY
                 m.fecha_hora::date,
@@ -199,8 +271,12 @@ def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
                 COALESCE(e.nombres, 'Desconocido / Sin Registro'),
                 COALESCE(emp.nombre, 'Sin Hacienda'),
                 COALESCE(emp.id, e.empacadora_id),
+                COALESCE(dept.nombre, 'Sin departamento'),
+                COALESCE(cg.nombre, 'Sin cargo'),
                 COALESCE(d.rol, e.area, 'Sin Área'),
                 COALESCE(CONCAT(d.nombre, ' (', m.sn_dispositivo, ')'), m.sn_dispositivo),
+                COALESCE(reg.tolerancia_entrada_min, 0),
+                COALESCE(reg.tolerancia_salida_min, 0),
                 (e.pin IS NULL)
         )
         SELECT *
@@ -259,6 +335,10 @@ def render():
         FROM dispositivos
         WHERE rol IS NOT NULL AND TRIM(rol) <> ''
         UNION
+        SELECT DISTINCT UPPER(TRIM(nombre)) AS area
+        FROM areas_biometricos
+        WHERE activa = TRUE AND nombre IS NOT NULL AND TRIM(nombre) <> ''
+        UNION
         SELECT DISTINCT UPPER(TRIM(area_autorizada)) AS area
         FROM empleado_haciendas
         WHERE area_autorizada IS NOT NULL AND TRIM(area_autorizada) <> '' AND UPPER(TRIM(area_autorizada)) <> 'GENERAL'
@@ -277,6 +357,8 @@ def render():
     # --------------------------------------------------------------------------
     with tab_rep_emps:
         st.subheader("Filtrar Personal y Autorizaciones")
+        df_resultado_emps = pd.DataFrame()
+        filtros_emps = {}
 
         if df_haciendas.empty:
             st.caption("No hay haciendas registradas en el sistema.")
@@ -302,7 +384,6 @@ def render():
                 hac_id_filtro = hac_opts[sel_hac_lbl]
 
             with col_f3:
-                # Filtra dónde está el biométrico o localidad operativa (Comedor/Cocina, Empaque, Garita, Oficina, etc.)
                 ubic_opts = {"Todas las ubicaciones": None}
                 df_disp_filtrados = df_dispositivos
                 if hac_id_filtro is not None:
@@ -318,8 +399,7 @@ def render():
                     etiqueta = f"{prefijo}{nom_hac} + {rol_val.title()} ({nom_disp})"
                     ubic_opts[etiqueta] = ("DISPOSITIVO", h_id, rol_val, str(r["sn"]))
 
-                # Opción rápida de rol/localidad sin importar biométrico específico
-                for rol_rapido in ("COMEDOR", "EMPAQUE", "PALETIZADO", "OFICINA", "GARITA"):
+                for rol_rapido in areas_disponibles:
                     etiqueta_rol = f"Área / Localidad: {rol_rapido.title()}"
                     ubic_opts[etiqueta_rol] = ("ROL", hac_id_filtro, rol_rapido, None)
 
@@ -337,15 +417,27 @@ def render():
                     key="rep_emp_cedula",
                 )
 
+            filtros_emps = {
+                "empresa": sel_comp_lbl,
+                "hacienda": sel_hac_lbl,
+                "ubicacion": sel_ubic_lbl,
+                "area": sel_area,
+                "cedula_pin": busqueda_cedula.strip(),
+            }
+
             sql_emp = """
                 SELECT DISTINCT
                     emp.pin AS cedula,
                     emp.nombres,
+                    COALESCE(dept.nombre, 'Sin departamento') AS departamento,
+                    COALESCE(cg.nombre, 'Sin cargo') AS cargo,
                     COALESCE(emp.area, dept.nombre, 'Sin área') AS area,
+                    emp.fecha_contratacion,
                     emp.activo,
                     STRING_AGG(DISTINCT CONCAT('[', e_hac.codigo, '] ', e_hac.nombre), ', ') AS haciendas_autorizadas
                 FROM empleados emp
                 LEFT JOIN departamentos dept ON emp.departamento_id = dept.id
+                LEFT JOIN cargos cg ON emp.cargo_id = cg.id
                 LEFT JOIN empleado_haciendas eh ON emp.pin = eh.pin_empleado
                 LEFT JOIN empacadoras e_hac ON eh.empacadora_id = e_hac.id
                 LEFT JOIN companias c_hac ON e_hac.compania_id = c_hac.id
@@ -375,7 +467,7 @@ def render():
                                 SELECT 1
                                 FROM marcaciones m_u
                                 JOIN dispositivos d_u ON m_u.sn_dispositivo = d_u.sn
-                                WHERE LTRIM(TRIM(m_u.pin_empleado), '0') = LTRIM(TRIM(emp.pin), '0')
+                                WHERE fn_resolver_empleado_pin(m_u.pin_empleado) = emp.pin
                                   AND {" AND ".join(sub_conds)}
                             )
                             OR (
@@ -408,7 +500,7 @@ def render():
                                 SELECT 1
                                 FROM marcaciones m_r
                                 JOIN dispositivos d_r ON m_r.sn_dispositivo = d_r.sn
-                                WHERE LTRIM(TRIM(m_r.pin_empleado), '0') = LTRIM(TRIM(emp.pin), '0')
+                                WHERE fn_resolver_empleado_pin(m_r.pin_empleado) = emp.pin
                                   AND {" AND ".join(sub_conds)}
                             )
                         )
@@ -440,31 +532,60 @@ def render():
             if conds:
                 sql_emp += " WHERE " + " AND ".join(conds)
 
-            sql_emp += " GROUP BY emp.pin, emp.nombres, emp.area, dept.nombre, emp.activo ORDER BY emp.nombres ASC;"
+            sql_emp += (
+                " GROUP BY emp.pin, emp.nombres, dept.nombre, cg.nombre, emp.area, emp.fecha_contratacion, emp.activo"
+                " ORDER BY emp.nombres ASC;"
+            )
             df_resultado_emps = run_query(sql_emp, tuple(params_emp) if params_emp else None, fetch=True)
 
             if not df_resultado_emps.empty:
                 st.caption(f"Total colaboradores encontrados: {len(df_resultado_emps)} (máximo {PAGE_SIZE} por página)")
+                cols_emp_cfg = {
+                    "cedula": "Cédula / PIN",
+                    "nombres": "Apellidos y Nombres",
+                    "departamento": "Departamento",
+                    "cargo": "Cargo",
+                    "area": "Área / Localidad",
+                    "fecha_contratacion": "Fecha Contratación",
+                    "activo": "Activo",
+                    "haciendas_autorizadas": "Haciendas Autorizadas",
+                }
                 _render_paginacion(
                     df_resultado_emps,
                     state_key="rep_emp_page",
-                    column_config={
-                        "cedula": "Cédula / PIN",
-                        "nombres": "Apellidos y Nombres",
-                        "area": "Área / Localidad",
-                        "activo": "Activo",
-                        "haciendas_autorizadas": "Haciendas Autorizadas",
-                    },
+                    column_config=cols_emp_cfg,
                     page_size=PAGE_SIZE,
+                )
+                excel_emp_buf, excel_emp_name = generar_excel_reporte_df(
+                    df_resultado_emps,
+                    nombre_base="Empleados_Area_Hacienda",
+                    titulo_hoja="Empleados",
+                    column_labels=cols_emp_cfg,
+                )
+                st.download_button(
+                    label="📥 Descargar Empleados (Excel)",
+                    data=excel_emp_buf,
+                    file_name=excel_emp_name,
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="dl_rep_emp_xlsx",
                 )
             else:
                 st.caption("No se encontraron registros de empleados para los filtros seleccionados.")
+
+        render_asistente_ollama(
+            "emps",
+            "Empleados por Área / Hacienda",
+            df_resultado_emps,
+            filtros_activos=filtros_emps,
+        )
 
     # --------------------------------------------------------------------------
     # PESTAÑA 2: REPORTE DE MARCACIONES (ASISTENCIA / COMEDOR)
     # --------------------------------------------------------------------------
     with tab_rep_marc:
         st.subheader("Auditoría de Marcaciones (Empaque vs Comedor)")
+        df_resultado_marc = pd.DataFrame()
+        filtros_marc = {}
 
         if df_haciendas.empty:
             st.caption("No hay haciendas registradas en el sistema.")
@@ -481,8 +602,8 @@ def render():
                 sel_hac_m_lbl = st.selectbox("Hacienda Ubicación:", list(hac_marc_opts.keys()), key="rep_marc_hac")
                 hac_m_id = hac_marc_opts[sel_hac_m_lbl]
             with c_m4:
-                rol_opts = ["Todos los roles", "EMPAQUE", "COMEDOR", "PALETIZADO", "OFICINA", "GARITA"]
-                sel_rol = st.selectbox("Rol del Dispositivo:", rol_opts, key="rep_marc_rol")
+                rol_opts = ["Todos los roles"] + areas_disponibles
+                sel_rol = st.selectbox("Área / Rol del Dispositivo:", rol_opts, key="rep_marc_rol")
 
             c_m5, c_m6 = st.columns(2)
             with c_m5:
@@ -495,14 +616,27 @@ def render():
                 area_marc_opts = ["Todas las áreas"] + areas_disponibles
                 sel_area_m = st.selectbox("Área del Colaborador:", area_marc_opts, key="rep_marc_area")
 
+            filtros_marc = {
+                "desde": f_ini,
+                "hasta": f_fin,
+                "hacienda": sel_hac_m_lbl,
+                "rol_dispositivo": sel_rol,
+                "area_empleado": sel_area_m,
+                "cedula_pin": filtro_cedula_marc.strip(),
+            }
+
             sql_marc = """
                 SELECT m.fecha_hora, m.pin_empleado AS cedula,
                        COALESCE(e.nombres, 'Desconocido / Sin Registro') AS empleado,
+                       COALESCE(dept.nombre, 'Sin departamento') AS departamento,
+                       COALESCE(cg.nombre, 'Sin cargo') AS cargo,
                        COALESCE(e.area, 'N/D') AS area_empleado,
                        d.nombre AS dispositivo, d.rol AS rol_dispositivo,
                        emp.nombre AS hacienda_ubicacion, m.estado_verificacion
                 FROM marcaciones m
-                LEFT JOIN empleados e ON LTRIM(TRIM(m.pin_empleado), '0') = LTRIM(TRIM(e.pin), '0')
+                LEFT JOIN empleados e ON e.pin = fn_resolver_empleado_pin(m.pin_empleado)
+                LEFT JOIN departamentos dept ON e.departamento_id = dept.id
+                LEFT JOIN cargos cg ON e.cargo_id = cg.id
                 LEFT JOIN dispositivos d ON m.sn_dispositivo = d.sn
                 LEFT JOIN empacadoras emp ON d.empacadora_id = emp.id
             """
@@ -517,7 +651,7 @@ def render():
                 params_m.append(int(hac_m_id))
 
             if sel_rol != "Todos los roles":
-                conds_m.append("d.rol = %s::text")
+                conds_m.append("UPPER(COALESCE(d.rol, '')) = UPPER(%s::text)")
                 params_m.append(str(sel_rol))
 
             if filtro_cedula_marc.strip():
@@ -537,23 +671,46 @@ def render():
 
             if not df_resultado_marc.empty:
                 st.caption(f"Marcaciones encontradas: {len(df_resultado_marc)}")
+                cols_marc_cfg = {
+                    "fecha_hora": "Fecha y Hora",
+                    "cedula": "Cédula / PIN",
+                    "empleado": "Colaborador",
+                    "departamento": "Departamento",
+                    "cargo": "Cargo",
+                    "area_empleado": "Área de Trabajo",
+                    "dispositivo": "Reloj Biométrico",
+                    "rol_dispositivo": "Rol",
+                    "hacienda_ubicacion": "Hacienda Ubicación",
+                    "estado_verificacion": "Estado",
+                }
                 _render_paginacion(
                     df_resultado_marc,
                     state_key="rep_marc_page",
-                    column_config={
-                        "fecha_hora": "Fecha y Hora",
-                        "cedula": "Cédula / PIN",
-                        "empleado": "Colaborador",
-                        "area_empleado": "Área de Trabajo",
-                        "dispositivo": "Reloj Biométrico",
-                        "rol_dispositivo": "Rol",
-                        "hacienda_ubicacion": "Hacienda Ubicación",
-                        "estado_verificacion": "Estado",
-                    },
+                    column_config=cols_marc_cfg,
                     page_size=PAGE_SIZE,
+                )
+                excel_marc_buf, excel_marc_name = generar_excel_reporte_df(
+                    df_resultado_marc,
+                    nombre_base=f"Auditoria_Marcaciones_{f_ini}_{f_fin}",
+                    titulo_hoja="Marcaciones",
+                    column_labels=cols_marc_cfg,
+                )
+                st.download_button(
+                    label="📥 Descargar Marcaciones (Excel)",
+                    data=excel_marc_buf,
+                    file_name=excel_marc_name,
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="dl_rep_marc_xlsx",
                 )
             else:
                 st.caption("No se registran marcaciones en el rango de fechas y filtros seleccionados.")
+
+        render_asistente_ollama(
+            "marc",
+            "Marcaciones (Asistencia / Comedor)",
+            df_resultado_marc,
+            filtros_activos=filtros_marc,
+        )
 
     # --------------------------------------------------------------------------
     # PESTAÑA 3: INCONSISTENCIAS, MARCACIONES SIN REGISTRO Y AUSENCIAS
@@ -561,6 +718,8 @@ def render():
     with tab_rep_inc:
         st.subheader("Inconsistencias, Marcaciones Sin Registro y Ausencias")
         st.caption("Detecta PINs desconocidos, marcaciones impares (falta entrada o salida) y colaboradores activos sin marcación.")
+        df_inc = pd.DataFrame()
+        filtros_inc = {}
 
         if df_haciendas.empty:
             st.caption("No hay haciendas registradas en el sistema.")
@@ -593,6 +752,14 @@ def render():
                 area_inc_opts = ["Todas las áreas"] + areas_disponibles
                 sel_area_i = st.selectbox("Área:", area_inc_opts, key="rep_inc_area")
 
+            filtros_inc = {
+                "desde": f_inc_ini,
+                "hasta": f_inc_fin,
+                "tipo_incidencia": tipo_inc,
+                "hacienda": sel_hac_i_lbl,
+                "area": sel_area_i,
+            }
+
             if f_inc_ini > f_inc_fin:
                 st.warning("La fecha 'Desde' no puede ser mayor que 'Hasta'.")
             else:
@@ -602,7 +769,6 @@ def render():
                     tipo_inc=tipo_inc,
                 )
 
-                df_inc = pd.DataFrame()
                 if sql_inc:
                     params_inc[0] = f_inc_ini
                     params_inc[1] = f_inc_fin
@@ -613,27 +779,45 @@ def render():
                 if df_inc.empty:
                     st.caption("No se encontraron incidencias para el rango y filtros seleccionados.")
                 else:
+                    cols_inc_cfg = {
+                        "fecha": "Fecha",
+                        "pin": "PIN / Cédula",
+                        "colaborador": "Colaborador",
+                        "hacienda": "Hacienda",
+                        "departamento": "Departamento",
+                        "cargo": "Cargo",
+                        "area": "Área",
+                        "dispositivo_sn": "Dispositivo / SN",
+                        "total_marcas": "Total Marcas",
+                        "primera_marca": "Primera Marca",
+                        "ultima_marca": "Última Marca",
+                        "gracia_entrada_min": "Gracia Entrada (min)",
+                        "gracia_salida_min": "Gracia Salida (min)",
+                        "incidencia": "Diagnóstico / Incidencia",
+                    }
                     _render_paginacion(
                         df_inc,
                         state_key="rep_inc_page",
-                        column_config={
-                            "fecha": "Fecha",
-                            "pin": "PIN / Cédula",
-                            "colaborador": "Colaborador",
-                            "hacienda": "Hacienda",
-                            "area": "Área",
-                            "dispositivo_sn": "Dispositivo / SN",
-                            "total_marcas": "Total Marcas",
-                            "primera_marca": "Primera Marca",
-                            "ultima_marca": "Última Marca",
-                            "incidencia": "Diagnóstico / Incidencia",
-                        },
+                        column_config=cols_inc_cfg,
                         page_size=PAGE_SIZE,
                     )
-                    csv_data = df_inc.to_csv(index=False).encode("utf-8-sig")
-                    st.download_button(
-                        "Descargar Inconsistencias (CSV)",
-                        data=csv_data,
-                        file_name=f"inconsistencias_{f_inc_ini}_{f_inc_fin}.csv",
-                        mime="text/csv",
+                    excel_inc_buf, excel_inc_name = generar_excel_reporte_df(
+                        df_inc,
+                        nombre_base=f"Inconsistencias_{f_inc_ini}_{f_inc_fin}",
+                        titulo_hoja="Inconsistencias",
+                        column_labels=cols_inc_cfg,
                     )
+                    st.download_button(
+                        label="📥 Descargar Inconsistencias (Excel)",
+                        data=excel_inc_buf,
+                        file_name=excel_inc_name,
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key="dl_rep_inc_xlsx",
+                    )
+
+        render_asistente_ollama(
+            "inc",
+            "Inconsistencias y Ausencias",
+            df_inc,
+            filtros_activos=filtros_inc,
+        )

@@ -1,477 +1,927 @@
-# -*- coding: utf-8 -*-
-import streamlit as st
+from datetime import date
+import importlib
+import math
+from pathlib import Path
+import sys
+
 import pandas as pd
+import streamlit as st
+
+_RAIZ_PROYECTO = Path(__file__).resolve().parent.parent
+if str(_RAIZ_PROYECTO) not in sys.path:
+    sys.path.insert(0, str(_RAIZ_PROYECTO))
+
 from db import get_conn
-from main import encolar_comando_usuario_adms
+from views.empleados_servicios import (
+    buscar_empleado_equivalente_bd,
+    cargar_cargos_bd,
+    eliminar_empleado_con_baja_adms,
+    get_areas_biometricos,
+    get_biometricos_area,
+    guardar_permisos_empleado,
+    leer_cfg_emp,
+    limpiar_pin_raw,
+    notificar_sincronizacion_biometricos,
+    obtener_columnas_tabla,
+    obtener_conteo_biometria,
+    resolver_columna_cargo_empleados,
+    resolver_columna_fecha_empleados,
+    resolver_columna_fecha_ingreso_empleados,
+    resolver_foto_empleado,
+    run_query,
+    validar_cambio_pin_empleado,
+    validar_operacion_empleado,
+)
+
+POR_PAGINA = 10
 
 
-def run_query(query, params=None, fetch=False):
-    conn = get_conn()
-    cur = conn.cursor()
-    try:
-        if params:
-            cur.execute(query, params)
+def _obtener_modulo_departamento():
+    for mod_name in ("views.departamentos", "departamentos"):
+        try:
+            mod = importlib.import_module(mod_name)
+            if hasattr(mod, "render"):
+                return mod
+        except ImportError:
+            continue
+    return None
+
+
+def _obtener_modulo_cargos():
+    for mod_name in ("views.cargos", "cargos"):
+        try:
+            mod = importlib.import_module(mod_name)
+            if hasattr(mod, "render"):
+                return mod
+        except ImportError:
+            continue
+    return None
+
+
+def _render_asignacion_area_biometricos_localidad(
+    labels_suc: list[str],
+    mapa_suc: dict[str, int],
+    suc_base_id: int,
+    suc_base_label: str,
+    key_prefix: str,
+    permisos_previos: dict[int, list[str]] | None = None,
+    default_sucs: list[str] | None = None,
+    area_base_inicial: str | None = None,
+) -> list[tuple[int, str]]:
+    st.markdown("#### 📟 Asignación de Área, Biométricos y Localidad")
+
+    areas_base_bio = get_areas_biometricos(suc_base_id)
+    area_base_init_norm = str(area_base_inicial or "").strip().upper()
+    if areas_base_bio:
+        idx_area = 0
+        if area_base_init_norm and area_base_init_norm in areas_base_bio:
+            idx_area = areas_base_bio.index(area_base_init_norm)
+        area_base = st.selectbox(
+            "Área Física del Biométrico (Localidad Principal) *",
+            areas_base_bio,
+            index=idx_area,
+            key=f"{key_prefix}_area_bio_base_{suc_base_id}",
+        )
+        df_devs_base = get_biometricos_area(suc_base_id, area_base)
+        if not df_devs_base.empty:
+            resumen_devs = ", ".join(f"{r['nombre']} ({r['sn']})" for _, r in df_devs_base.iterrows())
+            st.caption(f"Biométricos en **{area_base}** ({suc_base_label}): {resumen_devs}")
+    else:
+        area_base = None
+        st.warning(f"⚠️ **{suc_base_label}** no tiene relojes biométricos configurados.")
+
+    sucs_sel = st.multiselect(
+        "Localidades Adicionales Autorizadas (Opcional):" if key_prefix == "c" else "Localidades habilitadas:",
+        labels_suc,
+        default=default_sucs or [],
+        key=f"{key_prefix}_sucs_{suc_base_id}",
+    )
+
+    permisos_set: set[tuple[int, str]] = set()
+    if area_base:
+        permisos_set.add((int(suc_base_id), str(area_base).strip().upper()))
+
+    for suc_lbl in sucs_sel:
+        suc_id_iter = int(mapa_suc[suc_lbl])
+        areas_disponibles = get_areas_biometricos(suc_id_iter)
+        if not areas_disponibles:
+            st.warning(f"⚠️ **{suc_lbl}** no tiene relojes biométricos configurados en ningún área.")
+            continue
+
+        if permisos_previos is not None:
+            prev_areas = [str(a).strip().upper() for a in permisos_previos.get(suc_id_iter, [])]
+            default_areas = [a for a in prev_areas if a in areas_disponibles]
         else:
-            cur.execute(query)
-        if fetch:
-            cols = [desc[0] for desc in cur.description]
-            rows = cur.fetchall()
-            return pd.DataFrame(rows, columns=cols)
-        conn.commit()
-        return True
-    except Exception as e:
-        conn.rollback()
-        raise e
-    finally:
-        cur.close()
-        conn.close()
+            default_areas = [area_base] if (suc_id_iter == int(suc_base_id) and area_base in areas_disponibles) else []
 
+        areas_sel = st.multiselect(
+            f"Áreas / Biométricos en **{suc_lbl}**:",
+            areas_disponibles,
+            default=default_areas,
+            key=f"{key_prefix}_areas_{suc_base_id}_{suc_id_iter}",
+        )
+        for ar in areas_sel:
+            permisos_set.add((suc_id_iter, str(ar).strip().upper()))
 
-def get_areas_biometricos(empacadora_id):
-    """Devuelve las áreas físicas (rol) que tienen al menos un biométrico configurado en la hacienda."""
-    df_disp = run_query("""
-        SELECT DISTINCT rol
-        FROM dispositivos
-        WHERE empacadora_id = %s
-          AND rol IS NOT NULL
-          AND TRIM(rol) <> ''
-        ORDER BY rol ASC;
-    """, (int(empacadora_id),), fetch=True)
-    if df_disp.empty:
-        return []
-    return df_disp["rol"].astype(str).tolist()
+    return list(permisos_set)
 
 
 def render():
-    st.title("👥 Gestión de Empleados y Autorizaciones Multihacienda")
-    st.write("Directorio centralizado separando la estructura organizacional (Departamento) de los permisos físicos de marcación (Áreas con Biométricos).")
+    if "emp_modo_vista" not in st.session_state:
+        st.session_state.emp_modo_vista = "listado"
+    if "emp_pagina" not in st.session_state:
+        st.session_state.emp_pagina = 1
+    if "emp_editar_pin" not in st.session_state:
+        st.session_state.emp_editar_pin = None
 
-    df_haciendas = run_query("""
+    mod_dep = _obtener_modulo_departamento()
+    mod_cg = _obtener_modulo_cargos()
+
+    if st.session_state.emp_modo_vista == "departamentos" and mod_dep is not None:
+        if st.button("← Volver a Empleados", key="btn_volver_empleados_desde_dep"):
+            st.session_state.emp_modo_vista = "listado"
+            st.rerun()
+        mod_dep.render()
+        return
+
+    if st.session_state.emp_modo_vista == "cargos" and mod_cg is not None:
+        if st.button("← Volver a Empleados", key="btn_volver_empleados_desde_cg"):
+            st.session_state.emp_modo_vista = "listado"
+            st.rerun()
+        mod_cg.render()
+        return
+
+    df_sucursales = run_query(
+        """
         SELECT e.id, e.codigo, e.nombre, c.nombre AS compania
         FROM empacadoras e
         JOIN companias c ON e.compania_id = c.id
         WHERE e.activa = TRUE
         ORDER BY c.nombre ASC, e.codigo ASC;
-    """, fetch=True)
+        """,
+        fetch=True,
+    )
 
-    df_departamentos = run_query("""
+    df_departamentos = run_query(
+        """
         SELECT id, empacadora_id, nombre
         FROM departamentos
         WHERE activo = TRUE
         ORDER BY nombre ASC;
-    """, fetch=True)
+        """,
+        fetch=True,
+    )
 
-    tab_lista, tab_crear, tab_editar = st.tabs(["📋 Listado y Filtros", "➕ Registrar Empleado", "✏️ Modificar / Permisos"])
+    df_cargos = cargar_cargos_bd()
+    cols_emp = obtener_columnas_tabla("empleados")
+    col_cargo_emp = resolver_columna_cargo_empleados(cols_emp)
+    col_fecha_emp = resolver_columna_fecha_empleados(cols_emp)
+    col_fecha_ing_emp = resolver_columna_fecha_ingreso_empleados(cols_emp)
 
-    # --------------------------------------------------------------------------
-    # PESTAÑA 1: LISTADO Y FILTROS
-    # --------------------------------------------------------------------------
-    with tab_lista:
-        st.subheader("Directorio de Empleados Registrados")
-
-        if df_haciendas.empty:
-            st.info("No hay haciendas empacadoras registradas en el sistema.")
+    h_left, h_dep, h_cg, h_right = st.columns([2.7, 1.25, 1.15, 1.4])
+    with h_left:
+        st.markdown(
+            '<span class="bc-emp-header-anchor"></span><div class="bc-emp-title">👥 Gestión de Empleados</div>',
+            unsafe_allow_html=True,
+        )
+    with h_dep:
+        if st.button("🗂️ Departamento", use_container_width=True, key="btn_ir_departamentos_emp"):
+            st.session_state.emp_modo_vista = "departamentos"
+            st.session_state.emp_editar_pin = None
+            st.rerun()
+    with h_cg:
+        if st.button("💼 Cargo", use_container_width=True, key="btn_ir_cargos_emp"):
+            st.session_state.emp_modo_vista = "cargos"
+            st.session_state.emp_editar_pin = None
+            st.rerun()
+    with h_right:
+        if st.session_state.emp_modo_vista == "crear":
+            if st.button("← Volver al listado", use_container_width=True, key="btn_volver_desde_crear"):
+                st.session_state.emp_modo_vista = "listado"
+                st.session_state.emp_editar_pin = None
+                st.rerun()
         else:
-            c_f1, c_f2 = st.columns(2)
+            if st.button("+ Nuevo Empleado", type="primary", use_container_width=True, key="btn_nuevo_empleado_top"):
+                st.session_state.emp_modo_vista = "crear"
+                st.session_state.emp_editar_pin = None
+                st.rerun()
+
+    if st.session_state.emp_modo_vista == "departamentos":
+        st.warning("No se encontró `departamentos.py` con función `render()`.")
+        return
+
+    if st.session_state.emp_modo_vista == "cargos":
+        st.warning("No se encontró `cargos.py` con función `render()`.")
+        return
+
+    if st.session_state.emp_modo_vista == "listado":
+        if df_sucursales.empty:
+            st.info("No hay sucursales registradas en el sistema.")
+        else:
+            c_f1, c_f2, c_f3 = st.columns([2, 1.5, 1.5])
             with c_f1:
-                filtro_hac_opts = {"Todas las haciendas": None}
-                for _, r in df_haciendas.iterrows():
-                    filtro_hac_opts[f"[{r['codigo']}] {r['nombre']} ({r['compania']})"] = int(r["id"])
-                filtro_sel = st.selectbox("Filtrar por Hacienda Autorizada:", list(filtro_hac_opts.keys()))
-                hac_filtro_id = filtro_hac_opts[filtro_sel]
-
+                st.markdown('<span class="bc-emp-filter-anchor"></span>', unsafe_allow_html=True)
+                busqueda_txt = st.text_input(
+                    "Buscar por nombre, cédula o PIN...",
+                    placeholder="🔍 Buscar por nombre, cédula o PIN...",
+                    label_visibility="collapsed",
+                    key="emp_filtro_txt",
+                )
             with c_f2:
-                busqueda_txt = st.text_input("Buscar por Cédula / PIN o Nombre:", placeholder="Escriba para filtrar...")
+                suc_filtro_opts = {"Todas las Localidades": None}
+                for _, r in df_sucursales.iterrows():
+                    suc_filtro_opts[f"[{r['codigo']}] {r['nombre']} ({r['compania']})"] = int(r["id"])
+                filtro_sel = st.selectbox(
+                    "Localidad:",
+                    list(suc_filtro_opts.keys()),
+                    label_visibility="collapsed",
+                    key="emp_filtro_loc",
+                )
+                suc_filtro_id = suc_filtro_opts[filtro_sel]
+            with c_f3:
+                areas_opts = ["Todos los Departamentos"]
+                if not df_departamentos.empty:
+                    areas_opts.extend(sorted(df_departamentos["nombre"].dropna().astype(str).unique().tolist()))
+                area_sel = st.selectbox(
+                    "Departamento:",
+                    areas_opts,
+                    label_visibility="collapsed",
+                    key="emp_filtro_area",
+                )
 
-            base_sql = """
-                SELECT DISTINCT emp.pin AS cedula_pin, emp.nombres, 
-                       COALESCE(d.nombre, 'Sin asignar') AS departamento_cargo,
-                       emp.activo,
-                       STRING_AGG(CONCAT('[', e_hac.codigo, '] ', e_hac.nombre, ' (', eh.area_autorizada, ')'), ', ') AS permisos_hacienda_area
+            col_foto_sql = ""
+            for cand_foto in ("foto_url", "foto", "imagen", "avatar"):
+                if cand_foto in cols_emp:
+                    col_foto_sql = f", emp.{cand_foto} AS foto_ref"
+                    break
+
+            extra_list_cols = []
+            if col_cargo_emp:
+                extra_list_cols.append(f"emp.{col_cargo_emp} AS cargo_ref")
+            if col_fecha_emp:
+                extra_list_cols.append(f"emp.{col_fecha_emp} AS fecha_ref")
+            if col_fecha_ing_emp and col_fecha_ing_emp != col_fecha_emp:
+                extra_list_cols.append(f"emp.{col_fecha_ing_emp} AS fecha_ing_ref")
+            extra_list_sql = (", " + ", ".join(extra_list_cols)) if extra_list_cols else ""
+
+            base_sql = f"""
+                SELECT DISTINCT emp.pin AS cedula_pin, emp.nombres,
+                       COALESCE(d.nombre, 'Sin asignar') AS departamento_nombre,
+                       emp.activo
+                       {col_foto_sql}
+                       {extra_list_sql}
                 FROM empleados emp
                 LEFT JOIN departamentos d ON emp.departamento_id = d.id
                 LEFT JOIN empleado_haciendas eh ON emp.pin = eh.pin_empleado
-                LEFT JOIN empacadoras e_hac ON eh.empacadora_id = e_hac.id
             """
             condiciones = []
             params = []
 
-            if hac_filtro_id:
+            if suc_filtro_id:
                 condiciones.append("emp.pin IN (SELECT pin_empleado FROM empleado_haciendas WHERE empacadora_id = %s)")
-                params.append(hac_filtro_id)
+                params.append(suc_filtro_id)
+
+            if area_sel and area_sel != "Todos los Departamentos":
+                condiciones.append("COALESCE(d.nombre, '') = %s")
+                params.append(area_sel)
 
             if busqueda_txt.strip():
-                condiciones.append("(emp.pin ILIKE %s OR emp.nombres ILIKE %s)")
+                condiciones.append("(emp.pin ILIKE %s OR emp.nombres ILIKE %s OR COALESCE(d.nombre, '') ILIKE %s)")
                 like_val = f"%{busqueda_txt.strip()}%"
-                params.extend([like_val, like_val])
+                params.extend([like_val, like_val, like_val])
 
             if condiciones:
                 base_sql += " WHERE " + " AND ".join(condiciones)
 
-            base_sql += " GROUP BY emp.pin, emp.nombres, d.nombre, emp.activo ORDER BY emp.nombres ASC;"
+            group_extras = []
+            if col_foto_sql:
+                group_extras.append("emp." + col_foto_sql.split("emp.")[1].split(" AS ")[0])
+            for c_ex in extra_list_cols:
+                group_extras.append(c_ex.split(" AS ")[0])
+            group_sql = (", " + ", ".join(group_extras)) if group_extras else ""
+
+            base_sql += f" GROUP BY emp.pin, emp.nombres, d.nombre, emp.activo{group_sql} ORDER BY emp.nombres ASC;"
             df_empleados = run_query(base_sql, tuple(params) if params else None, fetch=True)
 
             if df_empleados.empty:
                 st.info("No hay empleados registrados para los criterios seleccionados.")
             else:
-                st.dataframe(
-                    df_empleados,
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={
-                        "cedula_pin": "Cédula / PIN Biométrico",
-                        "nombres": "Apellidos y Nombres",
-                        "departamento_cargo": "Departamento / Cargo Org.",
-                        "activo": "Activo",
-                        "permisos_hacienda_area": "Haciendas y Áreas Autorizadas (Con Biométrico)"
-                    }
-                )
+                total_reg = len(df_empleados)
+                total_pags = max(1, math.ceil(total_reg / POR_PAGINA))
+                if st.session_state.emp_pagina > total_pags:
+                    st.session_state.emp_pagina = 1
+                pag_actual = st.session_state.emp_pagina
 
-    # --------------------------------------------------------------------------
-    # PESTAÑA 2: REGISTRAR EMPLEADO
-    # --------------------------------------------------------------------------
-    with tab_crear:
+                ini_idx = (pag_actual - 1) * POR_PAGINA
+                fin_idx = ini_idx + POR_PAGINA
+                df_pag = df_empleados.iloc[ini_idx:fin_idx].copy()
+
+                pins_pag = df_pag["cedula_pin"].astype(str).tolist()
+                todos_pins_bd = df_empleados["cedula_pin"].astype(str).tolist()
+                mapa_bio = obtener_conteo_biometria(pins_pag, todos_pins_bd=todos_pins_bd)
+                base_dir = Path(str(leer_cfg_emp("BASE_DIR", "") or _RAIZ_PROYECTO))
+
+                hc0, hc1, hc2, hc3, hc4, hc5, hc6 = st.columns([0.65, 1.35, 2.3, 1.45, 1.05, 1.55, 1.05])
+                hc0.markdown('<span class="bc-emp-thead-anchor"></span>**Foto**', unsafe_allow_html=True)
+                hc1.markdown("**Cédula / PIN**")
+                hc2.markdown("**Nombre**")
+                hc3.markdown("**Departamento**")
+                hc4.markdown("**Estado**")
+                hc5.markdown("**Huellas / Rostro**")
+                hc6.markdown("**Acciones**")
+
+                for idx_row, row in df_pag.iterrows():
+                    pin_val = str(row["cedula_pin"])
+                    nom_val = str(row["nombres"])
+                    dep_val = str(row["departamento_nombre"])
+                    act_val = bool(row["activo"])
+                    h_cnt, r_cnt = mapa_bio.get(pin_val, (0, 0))
+
+                    foto_src = resolver_foto_empleado(row["foto_ref"], base_dir) if "foto_ref" in row else ""
+                    if foto_src:
+                        avatar_html = f'<img src="{foto_src}" alt="{nom_val}" class="bc-emp-avatar" />'
+                    else:
+                        iniciales = "".join([p[0] for p in nom_val.split()[:2] if p]).upper() or "👤"
+                        avatar_html = f'<div class="bc-emp-avatar-placeholder">{iniciales}</div>'
+
+                    estado_html = (
+                        '<span class="bc-emp-pill-activo">Activo</span>'
+                        if act_val
+                        else '<span class="bc-emp-pill-inactivo">Inactivo</span>'
+                    )
+                    bio_html = f'<span class="bc-bio-badge">🖐️ {h_cnt} · 😊 {r_cnt}</span>'
+
+                    rc0, rc1, rc2, rc3, rc4, rc5, rc6 = st.columns([0.65, 1.35, 2.3, 1.45, 1.05, 1.55, 1.05])
+                    rc0.markdown(avatar_html, unsafe_allow_html=True)
+                    rc1.markdown(f"**{pin_val}**")
+                    rc2.markdown(nom_val)
+                    rc3.markdown(dep_val)
+                    rc4.markdown(estado_html, unsafe_allow_html=True)
+                    rc5.markdown(bio_html, unsafe_allow_html=True)
+
+                    b_edit, b_del = rc6.columns(2)
+                    if b_edit.button("✏️", key=f"row_edit_{pin_val}_{idx_row}", help="Editar empleado y permisos"):
+                        st.session_state.emp_editar_pin = pin_val
+                        st.session_state.emp_modo_vista = "editar"
+                        st.rerun()
+                    if b_del.button("🗑️", key=f"row_del_{pin_val}_{idx_row}", help="Eliminar empleado"):
+                        permitido_del_row, msg_no_del_row = validar_operacion_empleado(
+                            pin_val,
+                            activo=act_val,
+                            accion="eliminar",
+                        )
+                        if not permitido_del_row:
+                            st.warning(f"⚠️ {msg_no_del_row}")
+                        else:
+                            try:
+                                eliminar_empleado_con_baja_adms(pin_val, nom_val)
+                                st.success(f"Empleado '{nom_val}' eliminado y dado de baja en relojes.")
+                                st.rerun()
+                            except Exception as ex_d:
+                                st.error(f"No se puede eliminar: {ex_d}")
+
+                p_info, p_nav = st.columns([2.5, 3.5])
+                p_info.markdown(
+                    f'<div class="bc-emp-footer-info">Mostrando {ini_idx + 1} - {min(fin_idx, total_reg)} de {total_reg} registros</div>',
+                    unsafe_allow_html=True,
+                )
+                with p_nav:
+                    cols_pag = st.columns(total_pags + 1)
+                    for num_p in range(1, total_pags + 1):
+                        tipo_btn = "primary" if num_p == pag_actual else "secondary"
+                        if cols_pag[num_p - 1].button(str(num_p), type=tipo_btn, key=f"emp_pag_{num_p}"):
+                            st.session_state.emp_pagina = num_p
+                            st.rerun()
+                    if cols_pag[-1].button("→", key="emp_pag_next", disabled=(pag_actual >= total_pags), help="Siguiente página"):
+                        st.session_state.emp_pagina = min(total_pags, pag_actual + 1)
+                        st.rerun()
+
+    elif st.session_state.emp_modo_vista == "crear":
         st.subheader("Registrar Nuevo Colaborador")
 
-        if df_haciendas.empty:
-            st.warning("⚠️ Debe registrar al menos una hacienda empacadora antes de añadir empleados.")
+        if df_sucursales.empty:
+            st.warning("⚠️ Debe registrar al menos una sucursal antes de añadir empleados.")
         else:
-            mapa_hac = {f"[{r['codigo']}] {r['nombre']} ({r['compania']})": int(r["id"]) for _, r in df_haciendas.iterrows()}
-            labels_hac = list(mapa_hac.keys())
+            mapa_suc = {f"[{r['codigo']}] {r['nombre']} ({r['compania']})": int(r["id"]) for _, r in df_sucursales.iterrows()}
+            labels_suc = list(mapa_suc.keys())
 
-            e_hac_base_label = st.selectbox("1. Hacienda Principal (Procedencia del Colaborador) *", labels_hac, key="crear_emp_hac_base")
-            hac_base_id = mapa_hac[e_hac_base_label]
+            e_suc_base_label = st.selectbox(
+                "1. Sucursal Principal (Procedencia del Colaborador) *",
+                labels_suc,
+                key="crear_emp_hac_base",
+            )
+            suc_base_id = mapa_suc[e_suc_base_label]
 
-            deptos_hac = df_departamentos[df_departamentos["empacadora_id"] == hac_base_id] if not df_departamentos.empty else pd.DataFrame()
-            areas_base_bio = get_areas_biometricos(hac_base_id)
+            deptos_suc = (
+                df_departamentos[df_departamentos["empacadora_id"] == suc_base_id]
+                if not df_departamentos.empty
+                else pd.DataFrame()
+            )
 
-            if deptos_hac.empty:
-                st.warning("⚠️ Esta hacienda aún no tiene Departamentos / Cargos registrados. Créelos primero en su respectivo módulo.")
+            if deptos_suc.empty:
+                st.warning("⚠️ Esta sucursal aún no tiene Departamentos registrados. Créelos primero en su respectivo módulo.")
             else:
-                mapa_dep = {r["nombre"]: int(r["id"]) for _, r in deptos_hac.iterrows()}
+                mapa_dep = {r["nombre"]: int(r["id"]) for _, r in deptos_suc.iterrows()}
                 labels_dep = list(mapa_dep.keys())
 
-                col1, col2 = st.columns(2)
-                with col1:
-                    e_dep_label = st.selectbox("2. Departamento / Cargo Organizacional *", labels_dep, key="c_dep")
-                    e_cedula_pin = st.text_input("Número de Cédula (PIN en los Relojes) *", max_chars=13, placeholder="Ej: 0912345678", key="c_pin")
-                with col2:
+                cargos_lista = df_cargos["nombre"].dropna().astype(str).tolist() if not df_cargos.empty else []
+                mapa_cargo_id = (
+                    {str(r["nombre"]): int(r["id"]) for _, r in df_cargos.iterrows()}
+                    if not df_cargos.empty and "id" in df_cargos.columns
+                    else {}
+                )
+
+                c_p1, c_p2 = st.columns(2)
+                with c_p1:
+                    e_cedula_pin = st.text_input(
+                        "Cédula / PIN en los Relojes *",
+                        max_chars=13,
+                        placeholder="Ej: 0912345678",
+                        key="c_pin",
+                    )
+                with c_p2:
                     e_nombres = st.text_input("Apellidos y Nombres *", placeholder="Ej: Zambrano Vera Carlos", key="c_nom")
+
+                pin_preview = limpiar_pin_raw(e_cedula_pin)
+                if pin_preview:
+                    pin_eq_prev, crit_prev = buscar_empleado_equivalente_bd(pin_preview)
+                    if pin_eq_prev and pin_eq_prev != pin_preview:
+                        st.info(
+                            f"ℹ️ Se detectó un registro equivalente en la base: PIN **{pin_eq_prev}** "
+                            f"(criterio: `{crit_prev}`). Se actualizará ese mismo registro sin duplicarlo."
+                        )
+                    elif crit_prev.startswith("ambiguo_"):
+                        st.warning(
+                            f"⚠️ Existen múltiples registros con coincidencia parcial ({crit_prev}) para '{pin_preview}'. "
+                            "Verifique el PIN exacto antes de guardar."
+                        )
+
+                c_d1, c_d2, c_d3 = st.columns([1.5, 1.5, 2.0])
+                with c_d1:
+                    e_dep_label = st.selectbox("Departamento *", labels_dep, key="c_dep")
+                with c_d2:
+                    if cargos_lista:
+                        e_cargo_val = st.selectbox("Cargo *", cargos_lista, key="c_cargo_sel")
+                    else:
+                        e_cargo_val = st.text_input("Cargo *", key="c_cargo_txt")
+                with c_d3:
+                    e_fecha_contrato = st.date_input("Fecha de Contratación *", value=date.today(), key="c_fecha_contrato")
+                    if col_fecha_ing_emp and col_fecha_ing_emp != col_fecha_emp:
+                        e_fecha_ingreso = st.date_input("Fecha de Ingreso *", value=date.today(), key="c_fecha_ingreso")
+                    else:
+                        e_fecha_ingreso = e_fecha_contrato
                     e_activo = st.checkbox("Empleado Activo", value=True, key="c_act")
 
-                if areas_base_bio:
-                    e_area_bio_base = st.selectbox(
-                        "3. Área Física del Biométrico (En su Hacienda de Registro) *",
-                        areas_base_bio,
-                        key=f"c_area_bio_base_{hac_base_id}"
-                    )
-                else:
-                    e_area_bio_base = None
-                    st.warning(f"⚠️ **{e_hac_base_label}** aún no tiene relojes biométricos configurados. Registre un dispositivo para asignar un área física de marcación.")
-
                 st.divider()
-                st.markdown("#### 🌴 Autorización de Marcación Adicional (Multihacienda)")
-                st.caption(
-                    f"El permiso principal en **{e_hac_base_label}**"
-                    + (f" (**{e_area_bio_base}**)" if e_area_bio_base else "")
-                    + " ya queda considerado desde el registro superior. Aquí solo agregue haciendas o áreas extra si aplica."
+                asignaciones_crear = _render_asignacion_area_biometricos_localidad(
+                    labels_suc=labels_suc,
+                    mapa_suc=mapa_suc,
+                    suc_base_id=suc_base_id,
+                    suc_base_label=e_suc_base_label,
+                    key_prefix="c",
                 )
-
-                e_hacs_extra = st.multiselect(
-                    "Haciendas Adicionales Autorizadas (Opcional):",
-                    labels_hac,
-                    key=f"c_hacs_extra_{hac_base_id}"
-                )
-
-                permisos_set = set()
-                if e_area_bio_base:
-                    permisos_set.add((hac_base_id, e_area_bio_base))
-
-                if e_hacs_extra:
-                    for hac_lbl in e_hacs_extra:
-                        hac_id_iter = mapa_hac[hac_lbl]
-                        areas_disponibles = get_areas_biometricos(hac_id_iter)
-
-                        if not areas_disponibles:
-                            st.warning(f"⚠️ **{hac_lbl}** no tiene relojes biométricos configurados en ningún área.")
-                        else:
-                            default_extra = [e_area_bio_base] if (hac_id_iter == hac_base_id and e_area_bio_base in areas_disponibles) else []
-                            areas_sel = st.multiselect(
-                                f"Áreas con biométricos en **{hac_lbl}**:",
-                                areas_disponibles,
-                                default=default_extra,
-                                key=f"c_areas_extra_{hac_base_id}_{hac_id_iter}_{e_area_bio_base}"
-                            )
-                            for ar in areas_sel:
-                                permisos_set.add((hac_id_iter, ar))
-
-                asignaciones_crear = list(permisos_set)
 
                 st.divider()
                 if st.button("Guardar Empleado y Permisos Granulares", type="primary", use_container_width=True):
-                    if not e_cedula_pin.strip() or not e_nombres.strip():
+                    cargo_limpio = str(e_cargo_val or "").strip().upper()
+                    pin_ingresado = limpiar_pin_raw(e_cedula_pin)
+                    pin_eq_bd, crit_eq = buscar_empleado_equivalente_bd(pin_ingresado) if pin_ingresado else (None, "")
+
+                    if not pin_ingresado or not e_nombres.strip():
                         st.error("La Cédula/PIN y los Apellidos y Nombres son obligatorios.")
+                    elif not cargo_limpio:
+                        st.error("Debe seleccionar o ingresar un Cargo.")
                     elif not asignaciones_crear:
-                        st.error("La hacienda seleccionada no tiene áreas con biométrico configurado y no seleccionó ninguna área adicional válida.")
+                        st.error(
+                            "La sucursal seleccionada no tiene áreas con biométrico configurado y no seleccionó ninguna área adicional válida."
+                        )
+                    elif crit_eq.startswith("ambiguo_"):
+                        st.error(
+                            f"No se puede guardar automáticamente: existen varios empleados con coincidencia ({crit_eq}) "
+                            f"para '{pin_ingresado}'. Revise o complete el PIN exacto."
+                        )
                     else:
+                        conn = None
                         try:
                             conn = get_conn()
                             cur = conn.cursor()
 
-                            pin_limpio = e_cedula_pin.strip()
+                            pin_limpio = pin_eq_bd if pin_eq_bd else pin_ingresado
                             nombre_limpio = e_nombres.strip().upper()
-                            area_principal_guardada = e_area_bio_base if e_area_bio_base else asignaciones_crear[0][1]
+                            area_principal_guardada = asignaciones_crear[0][1]
 
-                            cur.execute("""
-                                INSERT INTO empleados (pin, cedula, nombres, empacadora_id, departamento_id, area, activo)
-                                VALUES (%s, %s, %s, %s, %s, %s, %s)
-                                ON CONFLICT (pin) DO UPDATE SET
-                                    cedula = EXCLUDED.cedula,
-                                    nombres = EXCLUDED.nombres,
-                                    empacadora_id = EXCLUDED.empacadora_id,
-                                    departamento_id = EXCLUDED.departamento_id,
-                                    area = EXCLUDED.area,
-                                    activo = EXCLUDED.activo;
-                            """, (
+                            insert_cols = ["pin", "cedula", "nombres", "empacadora_id", "departamento_id", "area", "activo"]
+                            insert_vals = [
                                 pin_limpio,
                                 pin_limpio,
                                 nombre_limpio,
-                                hac_base_id,
+                                suc_base_id,
                                 mapa_dep[e_dep_label],
                                 area_principal_guardada,
-                                e_activo
-                            ))
+                                e_activo,
+                            ]
+                            update_sets = [
+                                "cedula = EXCLUDED.cedula",
+                                "nombres = EXCLUDED.nombres",
+                                "empacadora_id = EXCLUDED.empacadora_id",
+                                "departamento_id = EXCLUDED.departamento_id",
+                                "area = EXCLUDED.area",
+                                "activo = EXCLUDED.activo",
+                            ]
 
-                            cur.execute("DELETE FROM empleado_haciendas WHERE pin_empleado = %s;", (pin_limpio,))
-                            for h_id, area_auth in asignaciones_crear:
-                                cur.execute("""
-                                    INSERT INTO empleado_haciendas (pin_empleado, empacadora_id, area_autorizada)
-                                    VALUES (%s, %s, %s)
-                                    ON CONFLICT DO NOTHING;
-                                """, (pin_limpio, h_id, area_auth))
+                            if col_cargo_emp:
+                                valor_cargo_bd = (
+                                    mapa_cargo_id[cargo_limpio]
+                                    if col_cargo_emp == "cargo_id" and cargo_limpio in mapa_cargo_id
+                                    else cargo_limpio
+                                )
+                                insert_cols.append(col_cargo_emp)
+                                insert_vals.append(valor_cargo_bd)
+                                update_sets.append(f"{col_cargo_emp} = EXCLUDED.{col_cargo_emp}")
 
+                            if col_fecha_emp:
+                                insert_cols.append(col_fecha_emp)
+                                insert_vals.append(e_fecha_contrato)
+                                update_sets.append(f"{col_fecha_emp} = EXCLUDED.{col_fecha_emp}")
+
+                            if col_fecha_ing_emp and col_fecha_ing_emp != col_fecha_emp:
+                                insert_cols.append(col_fecha_ing_emp)
+                                insert_vals.append(e_fecha_ingreso)
+                                update_sets.append(f"{col_fecha_ing_emp} = EXCLUDED.{col_fecha_ing_emp}")
+
+                            placeholders_sql = ", ".join(["%s"] * len(insert_vals))
+                            cols_sql = ", ".join(insert_cols)
+                            upd_sql = ", ".join(update_sets)
+
+                            cur.execute(
+                                f"""
+                                INSERT INTO empleados ({cols_sql})
+                                VALUES ({placeholders_sql})
+                                ON CONFLICT (pin) DO UPDATE SET
+                                    {upd_sql};
+                                """,
+                                tuple(insert_vals),
+                            )
+
+                            guardar_permisos_empleado(cur, pin_limpio, asignaciones_crear)
                             conn.commit()
                             cur.close()
                             conn.close()
+                            conn = None
 
-                            # Encolar comando ADMS para enviar a los dispositivos autorizados
-                            cmds = encolar_comando_usuario_adms(
-                                pin=pin_limpio,
-                                nombres=nombre_limpio,
-                                permisos_hacienda_area=asignaciones_crear,
-                                activo=bool(e_activo)
+                            res_sync = notificar_sincronizacion_biometricos(
+                                pin_limpio=pin_limpio,
+                                nombre_limpio=nombre_limpio,
+                                asignaciones=asignaciones_crear,
+                                activo=bool(e_activo),
                             )
 
-                            msg_exito = f"¡Empleado '{nombre_limpio}' guardado con éxito con {len(asignaciones_crear)} permiso(s) de Hacienda + Área!"
-                            if cmds > 0:
-                                msg_exito += f" (Se encolaron {cmds} comando(s) hacia los relojes PUSH_ADMS)."
-                            st.success(msg_exito)
+                            st.success(
+                                f"¡Empleado '{nombre_limpio}' (PIN {pin_limpio}) guardado con éxito con "
+                                f"{len(asignaciones_crear)} permiso(s) de Sucursal + Área!{res_sync}"
+                            )
 
                         except Exception as ex:
+                            if conn is not None:
+                                try:
+                                    conn.rollback()
+                                    conn.close()
+                                except Exception:
+                                    pass
                             st.error(f"Error al guardar el empleado: {ex}")
 
-    # --------------------------------------------------------------------------
-    # PESTAÑA 3: MODIFICAR / PERMISOS
-    # --------------------------------------------------------------------------
-    with tab_editar:
-        st.subheader("Modificar Datos Organizacionales o Permisos Físicos")
+    else:
+        top_ed_l, top_ed_r = st.columns([4, 1.3])
+        top_ed_l.subheader("Modificar Datos Organizacionales y Permisos")
+        if top_ed_r.button("← Volver al listado", use_container_width=True, key="btn_volver_listado_emp"):
+            st.session_state.emp_modo_vista = "listado"
+            st.session_state.emp_editar_pin = None
+            st.rerun()
 
-        df_emp_ed = run_query("""
-            SELECT emp.pin, emp.nombres, emp.departamento_id, emp.area, emp.activo, emp.empacadora_id
-            FROM empleados emp
-            ORDER BY emp.nombres ASC;
-        """, fetch=True)
+        pin_buscar = st.session_state.get("emp_editar_pin")
+        extra_sel_cols = []
+        if col_cargo_emp:
+            extra_sel_cols.append(f"emp.{col_cargo_emp} AS cargo_val")
+        if col_fecha_emp:
+            extra_sel_cols.append(f"emp.{col_fecha_emp} AS fecha_contrato_val")
+        if col_fecha_ing_emp and col_fecha_ing_emp != col_fecha_emp:
+            extra_sel_cols.append(f"emp.{col_fecha_ing_emp} AS fecha_ingreso_val")
+        extra_sql = (", " + ", ".join(extra_sel_cols)) if extra_sel_cols else ""
 
-        if df_haciendas.empty or df_emp_ed.empty:
-            st.info("No hay empleados registrados para editar.")
+        df_emp_ed = (
+            run_query(
+                f"""
+                SELECT emp.pin, emp.nombres, emp.departamento_id, emp.area, emp.activo, emp.empacadora_id
+                       {extra_sql}
+                FROM empleados emp
+                WHERE emp.pin = %s;
+                """,
+                (pin_buscar,),
+                fetch=True,
+            )
+            if pin_buscar
+            else pd.DataFrame()
+        )
+
+        if df_sucursales.empty or df_emp_ed.empty:
+            st.info("Seleccione un empleado con el botón ✏️ del listado para editarlo.")
         else:
-            mapa_hac = {f"[{r['codigo']}] {r['nombre']}": int(r["id"]) for _, r in df_haciendas.iterrows()}
-            labels_hac = list(mapa_hac.keys())
+            mapa_suc = {f"[{r['codigo']}] {r['nombre']}": int(r["id"]) for _, r in df_sucursales.iterrows()}
+            labels_suc = list(mapa_suc.keys())
 
-            opciones_emp = {f"Cédula/PIN: {r['pin']} - {r['nombres']}": r for _, r in df_emp_ed.iterrows()}
-            sel_emp_label = st.selectbox("Seleccione el Empleado a gestionar:", list(opciones_emp.keys()), key="ed_sel_emp")
-            emp_actual = opciones_emp[sel_emp_label]
-            pin_target = emp_actual["pin"]
+            emp_actual = df_emp_ed.iloc[0]
+            pin_target = str(emp_actual["pin"])
 
-            df_auth = run_query("SELECT empacadora_id, area_autorizada FROM empleado_haciendas WHERE pin_empleado = %s;", (pin_target,), fetch=True)
+            df_auth = run_query(
+                """
+                SELECT empacadora_id, UPPER(TRIM(area_autorizada)) AS area_autorizada
+                FROM empleado_haciendas
+                WHERE pin_empleado = %s;
+                """,
+                (pin_target,),
+                fetch=True,
+            )
 
-            permisos_por_hac = {}
-            permisos_anteriores_set = set()
+            permisos_por_suc: dict[int, list[str]] = {}
+            permisos_anteriores_set: set[tuple[int, str]] = set()
             if not df_auth.empty:
                 for _, row_a in df_auth.iterrows():
-                    hid = int(row_a["empacadora_id"])
-                    area_a = str(row_a["area_autorizada"]).strip()
-                    permisos_por_hac.setdefault(hid, []).append(area_a)
-                    permisos_anteriores_set.add((hid, area_a))
+                    sid = int(row_a["empacadora_id"])
+                    area_a = str(row_a["area_autorizada"]).strip().upper()
+                    if area_a:
+                        permisos_por_suc.setdefault(sid, []).append(area_a)
+                        permisos_anteriores_set.add((sid, area_a))
 
-            default_hacs_labels = [k for k, v in mapa_hac.items() if v in permisos_por_hac]
-            if not default_hacs_labels and emp_actual["empacadora_id"] in mapa_hac.values():
-                default_hacs_labels = [k for k, v in mapa_hac.items() if v == emp_actual["empacadora_id"]]
+            default_sucs_labels = [k for k, v in mapa_suc.items() if v in permisos_por_suc]
+            if not default_sucs_labels and emp_actual["empacadora_id"] in mapa_suc.values():
+                default_sucs_labels = [k for k, v in mapa_suc.items() if v == emp_actual["empacadora_id"]]
 
-            idx_base = 0
-            for i, lbl in enumerate(labels_hac):
-                if mapa_hac[lbl] == emp_actual["empacadora_id"]:
-                    idx_base = i
-                    break
+            idx_base = next((i for i, lbl in enumerate(labels_suc) if mapa_suc[lbl] == emp_actual["empacadora_id"]), 0)
+            ee_suc_base_label = st.selectbox(
+                "Sucursal Principal (Procedencia) *",
+                labels_suc,
+                index=idx_base,
+                key="edit_emp_hac_base",
+            )
+            suc_edit_base_id = mapa_suc[ee_suc_base_label]
 
-            ee_hac_base_label = st.selectbox("Hacienda Principal (Procedencia) *", labels_hac, index=idx_base, key="edit_emp_hac_base")
-            hac_edit_base_id = mapa_hac[ee_hac_base_label]
-
-            deptos_edit = df_departamentos[df_departamentos["empacadora_id"] == hac_edit_base_id] if not df_departamentos.empty else pd.DataFrame()
-            areas_edit_base_bio = get_areas_biometricos(hac_edit_base_id)
+            deptos_edit = (
+                df_departamentos[df_departamentos["empacadora_id"] == suc_edit_base_id]
+                if not df_departamentos.empty
+                else pd.DataFrame()
+            )
 
             if deptos_edit.empty:
-                st.warning("⚠️ La hacienda seleccionada no tiene departamentos activos registrados.")
+                st.warning("⚠️ La sucursal seleccionada no tiene departamentos activos registrados.")
             else:
                 mapa_dep_ed = {r["nombre"]: int(r["id"]) for _, r in deptos_edit.iterrows()}
                 labels_dep_ed = list(mapa_dep_ed.keys())
+                idx_dep_actual = next(
+                    (i for i, lbl in enumerate(labels_dep_ed) if mapa_dep_ed[lbl] == emp_actual["departamento_id"]),
+                    0,
+                )
 
-                idx_dep_actual = 0
-                for i, lbl in enumerate(labels_dep_ed):
-                    if mapa_dep_ed[lbl] == emp_actual["departamento_id"]:
-                        idx_dep_actual = i
-                        break
+                mapa_cargo_id_ed = (
+                    {str(r["nombre"]): int(r["id"]) for _, r in df_cargos.iterrows()}
+                    if not df_cargos.empty and "id" in df_cargos.columns
+                    else {}
+                )
+                id_a_nombre_cargo = {v: k for k, v in mapa_cargo_id_ed.items()}
 
-                col1, col2 = st.columns(2)
-                with col1:
-                    ee_dep_label = st.selectbox("Departamento / Cargo *", labels_dep_ed, index=idx_dep_actual, key=f"ed_dep_{pin_target}")
+                cargo_actual_str = ""
+                if "cargo_val" in emp_actual and pd.notna(emp_actual["cargo_val"]):
+                    if col_cargo_emp == "cargo_id":
+                        try:
+                            cargo_actual_str = id_a_nombre_cargo.get(int(emp_actual["cargo_val"]), "")
+                        except Exception:
+                            cargo_actual_str = str(emp_actual["cargo_val"]).strip()
+                    else:
+                        cargo_actual_str = str(emp_actual["cargo_val"]).strip()
+
+                cargos_lista_ed = df_cargos["nombre"].dropna().astype(str).tolist() if not df_cargos.empty else []
+                if cargo_actual_str and cargo_actual_str not in cargos_lista_ed:
+                    cargos_lista_ed.insert(0, cargo_actual_str)
+
+                fecha_actual_val = date.today()
+                if "fecha_contrato_val" in emp_actual and pd.notna(emp_actual["fecha_contrato_val"]):
+                    try:
+                        fecha_actual_val = pd.to_datetime(emp_actual["fecha_contrato_val"]).date()
+                    except Exception:
+                        fecha_actual_val = date.today()
+
+                fecha_ing_actual_val = fecha_actual_val
+                if "fecha_ingreso_val" in emp_actual and pd.notna(emp_actual["fecha_ingreso_val"]):
+                    try:
+                        fecha_ing_actual_val = pd.to_datetime(emp_actual["fecha_ingreso_val"]).date()
+                    except Exception:
+                        fecha_ing_actual_val = fecha_actual_val
+
+                ed_p1, ed_p2 = st.columns(2)
+                with ed_p1:
                     ee_cedula_pin = st.text_input("Cédula / PIN Biométrico *", value=pin_target, key=f"ed_pin_{pin_target}")
-                with col2:
+                with ed_p2:
                     ee_nombres = st.text_input("Apellidos y Nombres *", value=emp_actual["nombres"], key=f"ed_nom_{pin_target}")
+
+                ed_d1, ed_d2, ed_d3 = st.columns([1.5, 1.5, 2.0])
+                with ed_d1:
+                    ee_dep_label = st.selectbox(
+                        "Departamento *",
+                        labels_dep_ed,
+                        index=idx_dep_actual,
+                        key=f"ed_dep_{pin_target}",
+                    )
+                with ed_d2:
+                    if cargos_lista_ed:
+                        idx_cg = cargos_lista_ed.index(cargo_actual_str) if cargo_actual_str in cargos_lista_ed else 0
+                        ee_cargo_val = st.selectbox("Cargo *", cargos_lista_ed, index=idx_cg, key=f"ed_cargo_{pin_target}")
+                    else:
+                        ee_cargo_val = st.text_input("Cargo *", value=cargo_actual_str, key=f"ed_cargo_txt_{pin_target}")
+                with ed_d3:
+                    ee_fecha_contrato = st.date_input(
+                        "Fecha de Contratación *",
+                        value=fecha_actual_val,
+                        key=f"ed_fec_{pin_target}",
+                    )
+                    if col_fecha_ing_emp and col_fecha_ing_emp != col_fecha_emp:
+                        ee_fecha_ingreso = st.date_input(
+                            "Fecha de Ingreso *",
+                            value=fecha_ing_actual_val,
+                            key=f"ed_fec_ing_{pin_target}",
+                        )
+                    else:
+                        ee_fecha_ingreso = ee_fecha_contrato
                     ee_activo = st.checkbox("Empleado Activo", value=bool(emp_actual["activo"]), key=f"ed_act_{pin_target}")
 
-                if areas_edit_base_bio:
-                    idx_area_bio = 0
-                    area_guardada = emp_actual.get("area")
-                    if area_guardada in areas_edit_base_bio:
-                        idx_area_bio = areas_edit_base_bio.index(area_guardada)
-                    ee_area_bio_base = st.selectbox(
-                        "Área Física del Biométrico (En su Hacienda de Registro) *",
-                        areas_edit_base_bio,
-                        index=idx_area_bio,
-                        key=f"ed_area_bio_base_{pin_target}_{hac_edit_base_id}"
-                    )
-                else:
-                    ee_area_bio_base = None
-                    st.warning(f"⚠️ **{ee_hac_base_label}** no tiene relojes biométricos configurados.")
-
                 st.divider()
-                st.markdown("#### 🌴 Modificar Áreas con Biométricos Activos")
-                ee_hacs = st.multiselect("Haciendas habilitadas:", labels_hac, default=default_hacs_labels, key=f"ed_hacs_{pin_target}_{hac_edit_base_id}")
-
-                permisos_edit_set = set()
-                if ee_area_bio_base:
-                    permisos_edit_set.add((hac_edit_base_id, ee_area_bio_base))
-
-                if ee_hacs:
-                    for hac_lbl in ee_hacs:
-                        hac_id_iter = mapa_hac[hac_lbl]
-                        areas_disponibles = get_areas_biometricos(hac_id_iter)
-                        prev_areas = [a for a in permisos_por_hac.get(hac_id_iter, []) if a in areas_disponibles]
-
-                        areas_ed_sel = st.multiselect(
-                            f"Áreas con biométricos en **{hac_lbl}**:",
-                            areas_disponibles,
-                            default=prev_areas,
-                            key=f"ed_areas_{pin_target}_{hac_edit_base_id}_{hac_id_iter}"
-                        )
-                        for ar in areas_ed_sel:
-                            permisos_edit_set.add((hac_id_iter, ar))
-
-                asignaciones_editar = list(permisos_edit_set)
+                asignaciones_editar = _render_asignacion_area_biometricos_localidad(
+                    labels_suc=labels_suc,
+                    mapa_suc=mapa_suc,
+                    suc_base_id=suc_edit_base_id,
+                    suc_base_label=ee_suc_base_label,
+                    key_prefix=f"ed_{pin_target}",
+                    permisos_previos=permisos_por_suc,
+                    default_sucs=default_sucs_labels,
+                    area_base_inicial=emp_actual.get("area"),
+                )
+                permisos_edit_set = set(asignaciones_editar)
 
                 st.divider()
                 eb1, eb2 = st.columns(2)
-                btn_e_upd = eb1.button("Actualizar Cambios", type="primary", use_container_width=True, key=f"btn_upd_{pin_target}")
+                btn_e_upd = eb1.button(
+                    "Actualizar Cambios",
+                    type="primary",
+                    use_container_width=True,
+                    key=f"btn_upd_{pin_target}",
+                )
                 btn_e_del = eb2.button("🗑️ Eliminar Empleado", use_container_width=True, key=f"btn_del_{pin_target}")
 
                 if btn_e_upd:
-                    if not asignaciones_editar:
+                    cargo_ed_limpio = str(ee_cargo_val or "").strip().upper()
+                    pin_nuevo_limpio = limpiar_pin_raw(ee_cedula_pin)
+
+                    permitido_upd, msg_no_upd = validar_operacion_empleado(
+                        pin_target,
+                        activo=bool(ee_activo),
+                        accion="actualizar",
+                    )
+                    permitido_pin, msg_no_pin = validar_cambio_pin_empleado(pin_target, pin_nuevo_limpio)
+
+                    pin_conflicto, crit_conflicto = (
+                        buscar_empleado_equivalente_bd(pin_nuevo_limpio, excluir_pin=pin_target)
+                        if pin_nuevo_limpio and pin_nuevo_limpio != pin_target
+                        else (None, "")
+                    )
+
+                    if not permitido_upd:
+                        st.warning(f"⚠️ {msg_no_upd}")
+                    elif not permitido_pin:
+                        st.warning(f"⚠️ {msg_no_pin}")
+                    elif not pin_nuevo_limpio or not ee_nombres.strip():
+                        st.error("La Cédula/PIN y los Apellidos y Nombres son obligatorios.")
+                    elif not asignaciones_editar:
                         st.error("Debe seleccionar al menos un área con biométrico activo.")
+                    elif pin_conflicto or crit_conflicto.startswith("ambiguo_"):
+                        st.error(
+                            f"El PIN '{pin_nuevo_limpio}' ya coincide con otro registro existente "
+                            f"({pin_conflicto or 'múltiples candidatos'}, criterio: {crit_conflicto})."
+                        )
                     else:
+                        conn = None
                         try:
                             conn = get_conn()
                             cur = conn.cursor()
 
-                            pin_nuevo_limpio = ee_cedula_pin.strip()
                             nombre_nuevo_limpio = ee_nombres.strip().upper()
-                            area_prin_edit = ee_area_bio_base if ee_area_bio_base else asignaciones_editar[0][1]
+                            area_prin_edit = asignaciones_editar[0][1]
 
-                            cur.execute("""
-                                UPDATE empleados 
-                                SET pin=%s, cedula=%s, nombres=%s, empacadora_id=%s, departamento_id=%s, area=%s, activo=%s
-                                WHERE pin=%s;
-                            """, (
+                            upd_fields = [
+                                "pin=%s",
+                                "cedula=%s",
+                                "nombres=%s",
+                                "empacadora_id=%s",
+                                "departamento_id=%s",
+                                "area=%s",
+                                "activo=%s",
+                            ]
+                            upd_params = [
                                 pin_nuevo_limpio,
                                 pin_nuevo_limpio,
                                 nombre_nuevo_limpio,
-                                hac_edit_base_id,
+                                suc_edit_base_id,
                                 mapa_dep_ed[ee_dep_label],
                                 area_prin_edit,
                                 ee_activo,
-                                pin_target
-                            ))
+                            ]
 
-                            cur.execute("DELETE FROM empleado_haciendas WHERE pin_empleado = %s;", (pin_nuevo_limpio,))
-                            for h_id, area_auth in asignaciones_editar:
-                                cur.execute("""
-                                    INSERT INTO empleado_haciendas (pin_empleado, empacadora_id, area_autorizada)
-                                    VALUES (%s, %s, %s) ON CONFLICT DO NOTHING;
-                                """, (pin_nuevo_limpio, h_id, area_auth))
+                            if col_cargo_emp:
+                                valor_cargo_ed = (
+                                    mapa_cargo_id_ed[cargo_ed_limpio]
+                                    if col_cargo_emp == "cargo_id" and cargo_ed_limpio in mapa_cargo_id_ed
+                                    else cargo_ed_limpio
+                                )
+                                upd_fields.append(f"{col_cargo_emp}=%s")
+                                upd_params.append(valor_cargo_ed)
 
+                            if col_fecha_emp:
+                                upd_fields.append(f"{col_fecha_emp}=%s")
+                                upd_params.append(ee_fecha_contrato)
+
+                            if col_fecha_ing_emp and col_fecha_ing_emp != col_fecha_emp:
+                                upd_fields.append(f"{col_fecha_ing_emp}=%s")
+                                upd_params.append(ee_fecha_ingreso)
+
+                            upd_params.append(pin_target)
+
+                            if pin_nuevo_limpio != pin_target:
+                                cur.execute(
+                                    "DELETE FROM empleado_haciendas WHERE pin_empleado = %s;",
+                                    (pin_target,),
+                                )
+
+                            cur.execute(
+                                f"""
+                                UPDATE empleados
+                                SET {", ".join(upd_fields)}
+                                WHERE pin=%s;
+                                """,
+                                tuple(upd_params),
+                            )
+
+                            guardar_permisos_empleado(cur, pin_nuevo_limpio, asignaciones_editar)
                             conn.commit()
                             cur.close()
                             conn.close()
+                            conn = None
 
-                            # 1. Si cambió el PIN, dar de baja el PIN anterior en todos sus relojes previos
                             if pin_nuevo_limpio != pin_target and permisos_anteriores_set:
-                                encolar_comando_usuario_adms(
-                                    pin=pin_target,
-                                    nombres=nombre_nuevo_limpio,
-                                    permisos_hacienda_area=list(permisos_anteriores_set),
-                                    activo=False
+                                notificar_sincronizacion_biometricos(
+                                    pin_limpio=pin_target,
+                                    nombre_limpio=nombre_nuevo_limpio,
+                                    asignaciones=list(permisos_anteriores_set),
+                                    activo=False,
                                 )
-                            else:
-                                # 2. Si se quitaron permisos de alguna hacienda/área, dar de baja en esos relojes
-                                permisos_revocados = list(permisos_anteriores_set - permisos_edit_set)
-                                if permisos_revocados:
-                                    encolar_comando_usuario_adms(
-                                        pin=pin_nuevo_limpio,
-                                        nombres=nombre_nuevo_limpio,
-                                        permisos_hacienda_area=permisos_revocados,
-                                        activo=False
-                                    )
 
-                            # 3. Enviar datos actualizados (o baja si activo=False) a las áreas vigentes
-                            cmds = encolar_comando_usuario_adms(
-                                pin=pin_nuevo_limpio,
-                                nombres=nombre_nuevo_limpio,
-                                permisos_hacienda_area=asignaciones_editar,
-                                activo=bool(ee_activo)
+                            permisos_revocados = (
+                                list(permisos_anteriores_set - permisos_edit_set)
+                                if pin_nuevo_limpio == pin_target
+                                else []
                             )
 
-                            msg_upd = "¡Colaborador y permisos actualizados correctamente!"
-                            if cmds > 0:
-                                msg_upd += f" ({cmds} comando(s) encolados para relojes PUSH_ADMS)."
-                            st.success(msg_upd)
+                            res_sync_upd = notificar_sincronizacion_biometricos(
+                                pin_limpio=pin_nuevo_limpio,
+                                nombre_limpio=nombre_nuevo_limpio,
+                                asignaciones=asignaciones_editar,
+                                activo=bool(ee_activo),
+                                permisos_baja=permisos_revocados,
+                            )
+
+                            st.session_state.emp_editar_pin = pin_nuevo_limpio
+                            st.success(f"¡Colaborador y permisos actualizados correctamente!{res_sync_upd}")
                             st.rerun()
 
                         except Exception as ex:
+                            if conn is not None:
+                                try:
+                                    conn.rollback()
+                                    conn.close()
+                                except Exception:
+                                    pass
                             st.error(f"Error al actualizar: {ex}")
 
                 if btn_e_del:
-                    try:
-                        # Dar de baja en los biométricos antes de eliminarlo de la BD
-                        if permisos_anteriores_set:
-                            encolar_comando_usuario_adms(
-                                pin=pin_target,
-                                nombres=emp_actual["nombres"],
-                                permisos_hacienda_area=list(permisos_anteriores_set),
-                                activo=False
-                            )
-
-                        run_query("DELETE FROM empleados WHERE pin=%s;", (pin_target,))
-                        st.success("¡Empleado eliminado y dado de baja en los relojes autorizados!")
-                        st.rerun()
-                    except Exception as ex:
-                        st.error(f"No se puede eliminar este empleado: {ex}")
+                    permitido_del, msg_no_del = validar_operacion_empleado(
+                        pin_target,
+                        activo=bool(emp_actual["activo"]),
+                        accion="eliminar",
+                    )
+                    if not permitido_del:
+                        st.warning(f"⚠️ {msg_no_del}")
+                    else:
+                        try:
+                            eliminar_empleado_con_baja_adms(pin_target, emp_actual["nombres"])
+                            st.session_state.emp_editar_pin = None
+                            st.session_state.emp_modo_vista = "listado"
+                            st.success("¡Empleado eliminado y dado de baja en los relojes autorizados!")
+                            st.rerun()
+                        except Exception as ex:
+                            st.error(f"No se puede eliminar este empleado: {ex}")

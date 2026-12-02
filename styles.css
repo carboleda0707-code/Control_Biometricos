@@ -1,0 +1,780 @@
+.stApp {
+    background: linear-gradient(180deg, #dbeafe 0%, #eff6ff 100%) !important;
+    color: #0f172a;
+}
+
+header[data-testid="stHeader"],
+.stAppHeader {
+    position: fixed !important;
+    top: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    width: 100% !important;
+    height: 2rem !important;
+    min-height: 2rem !important;
+    max-height: 2rem !important;
+    padding: 0 0.65rem !important;
+    z-index: 999 !important;
+    background: linear-gradient(90deg, #05132e 0%, #08204e 55%, #051129 100%) !important;
+    border-bottom: 1px solid rgba(147, 197, 253, 0.25) !important;
+}
+
+header[data-testid="stHeader"] > div,
+.stAppHeader > div {
+    height: 100% !important;
+    min-height: 0 !important;
+    align-items: center !important;
+}
+
+header[data-testid="stHeader"] *,
+.stAppHeader * {
+    color: #f8fafc !important;
+}
+
+section[data-testid="stMain"],
+section[data-testid="stMain"] > div {
+    padding-top: 0 !important;
+    padding-left: 0 !important;
+    margin-left: 0 !important;
+    max-width: 100% !important;
+    width: 100% !important;
+}
+
+div[data-testid="stMainBlockContainer"],
+.block-container {
+    padding-top: 1.00rem !important;
+    padding-bottom: 1rem !important;
+    padding-left: 0.85rem !important;
+    padding-right: 0.85rem !important;
+    margin-top: 0 !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+    max-width: 100% !important;
+    width: 100% !important;
+}
+
+section[data-testid="stMain"] .block-container > div[data-testid="stVerticalBlock"] {
+    margin-top: 0 !important;
+    margin-left: 0 !important;
+    padding-left: 0 !important;
+    max-width: 100% !important;
+    width: 100% !important;
+}
+
+section[data-testid="stMain"] .block-container [data-testid="stMarkdownContainer"],
+section[data-testid="stMain"] .block-container .stMarkdown {
+    margin-left: 0 !important;
+    padding-left: 0 !important;
+    max-width: 100% !important;
+    width: 100% !important;
+}
+
+div[data-testid="stVerticalBlock"] > div {
+    gap: 0.45rem;
+}
+
+hr {
+    margin-top: 0.4rem !important;
+    margin-bottom: 0.5rem !important;
+    border-color: #93c5fd !important;
+}
+
+h1 {
+    font-size: 1.45rem !important;
+    font-weight: 800 !important;
+    color: #0f172a !important;
+    margin-top: 0 !important;
+    margin-bottom: 0.15rem !important;
+    line-height: 1.2 !important;
+}
+
+h2, .stSubheader {
+    font-size: 1.05rem !important;
+    font-weight: 700 !important;
+    color: #0f172a !important;
+    margin-top: 0.25rem !important;
+    margin-bottom: 0.25rem !important;
+}
+
+h3 {
+    font-size: 0.96rem !important;
+    font-weight: 700 !important;
+    color: #0f172a !important;
+}
+
+p, label, .stMarkdown, .stCaption, div[data-testid="stText"] {
+    font-size: 0.85rem !important;
+}
+
+/* ==================== TITULO CON TOOLTIP (?) ==================== */
+.bc-title-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    margin-top: 0.1rem;
+    margin-bottom: 0.35rem;
+}
+
+.bc-title-row h1 {
+    margin: 0 !important;
+}
+
+.bc-help-badge {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    background: #1d4ed8;
+    color: #ffffff;
+    font-size: 0.75rem;
+    font-weight: 800;
+    cursor: help;
+    user-select: none;
+    flex-shrink: 0;
+}
+
+.bc-help-badge::after {
+    content: attr(data-tooltip);
+    position: absolute;
+    left: 50%;
+    top: calc(100% + 6px);
+    transform: translateX(-15%);
+    background: #0f172a;
+    color: #f8fafc;
+    font-size: 0.76rem;
+    font-weight: 500;
+    line-height: 1.3;
+    padding: 0.4rem 0.65rem;
+    border-radius: 8px;
+    white-space: nowrap;
+    box-shadow: 0 6px 16px rgba(15, 23, 42, 0.22);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.15s ease;
+    z-index: 1000;
+}
+
+.bc-help-badge:hover::after {
+    opacity: 1;
+}
+
+/* ==================== BANNER SUPERIOR HERO ==================== */
+.bc-hero-banner {
+    position: relative;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 100% !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+    box-sizing: border-box !important;
+    min-height: 118px;
+    border-radius: 14px;
+    overflow: hidden;
+    margin-top: 0 !important;
+    margin-bottom: 0.6rem !important;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 1rem 1.8rem;
+    background: linear-gradient(90deg, #b8d4fa 0%, #cfe3fc 42%, #8bb8f8 100%);
+    border: 1px solid #93c5fd;
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.08);
+}
+
+.bc-hero-bg {
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 66%;
+    height: 100%;
+    background-size: cover;
+    background-position: center 42%;
+    -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.85) 28%, #000000 100%);
+    mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, 0.85) 28%, #000000 100%);
+    z-index: 1;
+}
+
+.bc-hero-shade {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+        90deg,
+        rgba(184, 212, 250, 0.96) 0%,
+        rgba(207, 227, 252, 0.85) 36%,
+        rgba(15, 23, 42, 0.12) 65%,
+        rgba(6, 20, 48, 0.58) 100%
+    );
+    z-index: 2;
+}
+
+.bc-hero-left {
+    position: relative;
+    z-index: 3;
+    max-width: 55%;
+}
+
+.bc-hero-title {
+    font-size: 1.72rem;
+    font-weight: 800;
+    color: #0b1b3d;
+    line-height: 1.12;
+    margin: 0;
+    letter-spacing: -0.01em;
+}
+
+.bc-hero-sub {
+    font-size: 1rem;
+    font-weight: 500;
+    color: #1e3a6e;
+    margin-top: 0.22rem;
+}
+
+.bc-hero-right {
+    position: relative;
+    z-index: 3;
+    text-align: right;
+    max-width: 38%;
+    line-height: 1.25;
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
+}
+
+.bc-hero-slogan {
+    font-size: 0.95rem;
+    font-weight: 700;
+    font-style: italic;
+    color: #ffffff;
+}
+
+.bc-hero-slogan-accent {
+    font-size: 0.97rem;
+    font-weight: 800;
+    font-style: italic;
+    color: #fde047;
+}
+
+/* ==================== SOLO BARRA LATERAL (AZUL MARINO) ==================== */
+section[data-testid="stSidebar"],
+section[data-testid="stSidebar"] > div,
+div[data-testid="stSidebar"],
+div[data-testid="stSidebarContent"],
+div[data-testid="stSidebarUserContent"] {
+    background: linear-gradient(180deg, #05132e 0%, #08204e 55%, #051129 100%) !important;
+    color: #f8fafc !important;
+    border-right: 1px solid #1e3a8a !important;
+}
+
+section[data-testid="stSidebar"] .block-container,
+section[data-testid="stSidebar"] > div:first-child > div:first-child {
+    padding-top: 2.55rem !important;
+    padding-bottom: 0.65rem !important;
+}
+
+section[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
+    gap: 0.35rem !important;
+}
+
+section[data-testid="stSidebar"] h1,
+section[data-testid="stSidebar"] h2,
+section[data-testid="stSidebar"] h3,
+section[data-testid="stSidebar"] label,
+section[data-testid="stSidebar"] p,
+section[data-testid="stSidebar"] span,
+section[data-testid="stSidebar"] .stMarkdown,
+section[data-testid="stSidebar"] .stMarkdown p,
+section[data-testid="stSidebar"] .stMarkdown li,
+section[data-testid="stSidebar"] .stCaption,
+section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] {
+    color: #f1f5f9 !important;
+}
+
+section[data-testid="stSidebar"] hr {
+    margin-top: 0.3rem !important;
+    margin-bottom: 0.35rem !important;
+    border-color: rgba(147, 197, 253, 0.25) !important;
+}
+
+/* Encabezado limpio con cliente y logo sin recuadro */
+.bc-brand-header {
+    text-align: center;
+    padding: 0.15rem 0.25rem 0.25rem 0.25rem;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+}
+
+.bc-client-name {
+    font-size: 0.84rem !important;
+    font-weight: 800 !important;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: #7dd3fc !important;
+    margin-bottom: 0.32rem;
+}
+
+.bc-fp-wrap {
+    width: 112px;
+    height: auto;
+    margin: 0 auto 0.32rem auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 10px;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    overflow: hidden;
+    padding: 0;
+}
+
+.bc-fp-img {
+    width: 112px;
+    max-width: 100%;
+    height: auto;
+    object-fit: contain;
+    border-radius: 10px;
+    border: none !important;
+    box-shadow: none !important;
+    background: transparent !important;
+}
+
+.bc-app-title {
+    font-size: 1.12rem !important;
+    font-weight: 800 !important;
+    color: #ffffff !important;
+    margin: 0;
+    line-height: 1.2;
+}
+
+.bc-app-sub {
+    font-size: 0.78rem !important;
+    font-weight: 600 !important;
+    color: #bae6fd !important;
+    margin-top: 0.14rem;
+}
+
+/* Opciones del menu en barra lateral */
+section[data-testid="stSidebar"] div[role="radiogroup"] {
+    gap: 0.2rem;
+}
+
+section[data-testid="stSidebar"] div[role="radiogroup"] > label {
+    background: rgba(15, 23, 42, 0.32) !important;
+    border-radius: 8px !important;
+    padding: 0.38rem 0.65rem !important;
+    margin: 0 !important;
+    cursor: pointer;
+    border: 1px solid rgba(148, 163, 184, 0.2) !important;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+section[data-testid="stSidebar"] div[role="radiogroup"] > label p,
+section[data-testid="stSidebar"] div[role="radiogroup"] > label span {
+    color: #f8fafc !important;
+    font-weight: 600 !important;
+}
+
+section[data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
+    background: rgba(37, 99, 235, 0.35) !important;
+    border-color: #93c5fd !important;
+}
+
+section[data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) {
+    background: linear-gradient(90deg, #1d4ed8 0%, #2563eb 100%) !important;
+    border-color: #bfdbfe !important;
+    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.45);
+}
+
+section[data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) p,
+section[data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) span {
+    color: #ffffff !important;
+    font-weight: 800 !important;
+}
+
+/* Pie de barra lateral con autor y logo */
+.bc-author-box {
+    margin-top: 0.35rem;
+    padding: 0.5rem 0.65rem;
+    border-radius: 10px;
+    background: rgba(23, 37, 84, 0.75);
+    border: 1px solid rgba(147, 197, 253, 0.35);
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+}
+
+.bc-author-logo {
+    width: 36px;
+    height: 36px;
+    object-fit: contain;
+    border-radius: 6px;
+    background: #ffffff;
+    padding: 2px;
+    flex-shrink: 0;
+}
+
+.bc-author-label {
+    font-size: 0.68rem !important;
+    font-weight: 700 !important;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #7dd3fc !important;
+    line-height: 1.1;
+}
+
+.bc-author-name {
+    font-size: 0.82rem !important;
+    font-weight: 700 !important;
+    color: #ffffff !important;
+    line-height: 1.25;
+    margin-top: 0.12rem;
+}
+
+.bc-author-link {
+    display: inline-block;
+    font-size: 0.82rem !important;
+    font-weight: 700 !important;
+    color: #ffffff !important;
+    text-decoration: none !important;
+    line-height: 1.25;
+    margin-top: 0.12rem;
+}
+
+.bc-author-link:hover {
+    color: #7dd3fc !important;
+    text-decoration: underline !important;
+}
+
+/* ==================== AREA PRINCIPAL: KPIS ANGOSTOS Y CON COLOR ==================== */
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) > div[data-testid="column"] {
+    padding-left: 0.25rem !important;
+    padding-right: 0.25rem !important;
+}
+
+div[data-testid="stMetric"] {
+    background: #ffffff;
+    border-radius: 11px;
+    padding: 0.62rem 0.78rem !important;
+    border: 1px solid #cbd5e1;
+    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.05);
+    border-top: 4px solid #2563eb;
+}
+
+div[data-testid="stMetric"] label {
+    color: #334155 !important;
+    font-weight: 700 !important;
+    font-size: 0.78rem !important;
+}
+
+div[data-testid="stMetric"] div[data-testid="stMetricValue"] {
+    font-weight: 800 !important;
+    font-size: 1.32rem !important;
+    line-height: 1.2 !important;
+}
+
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) > div[data-testid="column"]:nth-child(1) div[data-testid="stMetric"] {
+    background: linear-gradient(180deg, #eff6ff 0%, #ffffff 42%);
+    border-top-color: #2563eb;
+}
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) > div[data-testid="column"]:nth-child(1) div[data-testid="stMetricValue"] {
+    color: #1d4ed8 !important;
+}
+
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) > div[data-testid="column"]:nth-child(2) div[data-testid="stMetric"] {
+    background: linear-gradient(180deg, #ecfdf5 0%, #ffffff 42%);
+    border-top-color: #059669;
+}
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) > div[data-testid="column"]:nth-child(2) div[data-testid="stMetricValue"] {
+    color: #047857 !important;
+}
+
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) > div[data-testid="column"]:nth-child(3) div[data-testid="stMetric"] {
+    background: linear-gradient(180deg, #f5f3ff 0%, #ffffff 42%);
+    border-top-color: #7c3aed;
+}
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) > div[data-testid="column"]:nth-child(3) div[data-testid="stMetricValue"] {
+    color: #6d28d9 !important;
+}
+
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) > div[data-testid="column"]:nth-child(4) div[data-testid="stMetric"] {
+    background: linear-gradient(180deg, #fffbeb 0%, #ffffff 42%);
+    border-top-color: #d97706;
+}
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) > div[data-testid="column"]:nth-child(4) div[data-testid="stMetricValue"] {
+    color: #b45309 !important;
+}
+
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) > div[data-testid="column"]:nth-child(5) div[data-testid="stMetric"] {
+    background: linear-gradient(180deg, #ecfeff 0%, #ffffff 42%);
+    border-top-color: #0891b2;
+}
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) > div[data-testid="column"]:nth-child(5) div[data-testid="stMetricValue"] {
+    color: #0e7490 !important;
+}
+
+/* ==================== PANELES Y TARJETA DE ESTADO DE CONEXION ==================== */
+.bc-panel-card {
+    background: #ffffff;
+    border: 1px solid #bfdbfe;
+    border-radius: 12px;
+    padding: 0.9rem 1.05rem;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.05);
+}
+
+.bc-panel-header {
+    font-size: 0.95rem;
+    font-weight: 800;
+    color: #0f172a;
+    margin-bottom: 0.55rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.bc-conn-badge-ok {
+    background: #dcfce7;
+    color: #14532d;
+    border: 1px solid #86efac;
+    font-weight: 700;
+    padding: 0.22rem 0.65rem;
+    border-radius: 999px;
+    font-size: 0.75rem;
+}
+
+.bc-conn-badge-err {
+    background: #fee2e2;
+    color: #7f1d1d;
+    border: 1px solid #fca5a5;
+    font-weight: 700;
+    padding: 0.22rem 0.65rem;
+    border-radius: 999px;
+    font-size: 0.75rem;
+}
+
+.bc-conn-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.45rem;
+    margin-top: 0.35rem;
+}
+
+.bc-conn-item {
+    background: #f8fafc;
+    border: 1px solid #dbeafe;
+    border-left: 3px solid #2563eb;
+    border-radius: 8px;
+    padding: 0.42rem 0.6rem;
+}
+
+.bc-conn-label {
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: #475569;
+}
+
+.bc-conn-val {
+    font-size: 0.84rem;
+    font-weight: 700;
+    color: #0f172a;
+    margin-top: 0.08rem;
+    word-break: break-word;
+}
+
+.bc-hacienda-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.45rem 0.6rem;
+    border-radius: 8px;
+    background: #f8fafc;
+    border: 1px solid #cbd5e1;
+    margin-bottom: 0.35rem;
+    font-size: 0.82rem;
+    color: #0f172a;
+}
+
+.bc-pill-ok {
+    background: #dcfce7;
+    color: #14532d;
+    font-weight: 700;
+    padding: 0.15rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.74rem;
+}
+
+.bc-pill-warn {
+    background: #fef3c7;
+    color: #78350f;
+    font-weight: 700;
+    padding: 0.15rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.74rem;
+}
+
+/* ==================== VISTA EMPLEADOS Y LISTADOS ==================== */
+.bc-emp-title {
+    font-size: 1.35rem;
+    font-weight: 800;
+    color: #0f172a;
+    margin: 0;
+    line-height: 1.2;
+}
+
+.bc-emp-footer-info {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: #475569;
+    padding-top: 0.25rem;
+}
+
+.bc-emp-avatar {
+    width: 36px;
+    height: 36px;
+    border-radius: 999px;
+    object-fit: cover;
+    border: 2px solid #93c5fd;
+    background: #eff6ff;
+}
+
+.bc-emp-avatar-placeholder {
+    width: 36px;
+    height: 36px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.78rem;
+    font-weight: 800;
+    color: #1e3a8a;
+    background: #dbeafe;
+    border: 2px solid #93c5fd;
+}
+
+.bc-emp-pill-activo {
+    background: #dcfce7;
+    color: #14532d;
+    border: 1px solid #86efac;
+    font-weight: 700;
+    padding: 0.16rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    display: inline-block;
+}
+
+.bc-emp-pill-inactivo {
+    background: #fee2e2;
+    color: #7f1d1d;
+    border: 1px solid #fca5a5;
+    font-weight: 700;
+    padding: 0.16rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    display: inline-block;
+}
+
+.bc-bio-badge {
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: #0f172a;
+    background: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    border-radius: 7px;
+    padding: 0.2rem 0.45rem;
+    display: inline-block;
+}
+
+/* Sin recuadros blancos envolventes en el área principal */
+section[data-testid="stMain"] div[data-testid="stMainBlockContainer"],
+section[data-testid="stMain"] .block-container,
+section[data-testid="stMain"] div[data-testid="stVerticalBlock"]:has(.bc-emp-header-anchor),
+section[data-testid="stMain"] div[data-testid="stVerticalBlock"]:has(.bc-emp-filter-anchor),
+section[data-testid="stMain"] div[data-testid="stVerticalBlock"]:has(.bc-emp-table-anchor),
+section[data-testid="stMain"] div[data-testid="stVerticalBlockBorderWrapper"] {
+    background: transparent !important;
+    background-color: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+}
+
+/* Franja celeste ajustada únicamente a la fila de títulos de columna */
+
+div[data-testid="stHorizontalBlock"]:has([class*="-thead-anchor"]),
+div[data-testid="stHorizontalBlock"]:has(.bc-table-header-anchor) {
+    background: #93c5fd !important;
+    border: none !important;
+    border-radius: 6px !important;
+    padding: 0.42rem 0.6rem !important;
+    margin-top: 0.25rem !important;
+    margin-bottom: 0.3rem !important;
+    align-items: center !important;
+    gap: 0.35rem !important;
+}
+
+div[data-testid="stHorizontalBlock"]:has(.bc-emp-thead-anchor) > div[data-testid="column"],
+div[data-testid="stHorizontalBlock"]:has([class*="-thead-anchor"]) > div[data-testid="column"],
+div[data-testid="stHorizontalBlock"]:has(.bc-table-header-anchor) > div[data-testid="column"] {
+    display: flex !important;
+    align-items: center !important;
+    padding-top: 0 !important;
+    padding-bottom: 0 !important;
+    min-height: 0 !important;
+}
+
+div[data-testid="stHorizontalBlock"]:has(.bc-emp-thead-anchor) > div[data-testid="column"] > div,
+div[data-testid="stHorizontalBlock"]:has([class*="-thead-anchor"]) > div[data-testid="column"] > div,
+div[data-testid="stHorizontalBlock"]:has(.bc-table-header-anchor) > div[data-testid="column"] > div,
+div[data-testid="stHorizontalBlock"]:has(.bc-emp-thead-anchor) > div[data-testid="column"] > div > div,
+div[data-testid="stHorizontalBlock"]:has([class*="-thead-anchor"]) > div[data-testid="column"] > div > div,
+div[data-testid="stHorizontalBlock"]:has(.bc-table-header-anchor) > div[data-testid="column"] > div > div {
+    display: flex !important;
+    align-items: center !important;
+    gap: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    min-height: 0 !important;
+}
+
+/* Colapsar el div ancla para que no empuje hacia abajo el texto de la primera columna */
+div[data-testid="stHorizontalBlock"]:has(.bc-emp-thead-anchor) [data-testid="stElementContainer"]:has(.bc-emp-thead-anchor),
+div[data-testid="stHorizontalBlock"]:has([class*="-thead-anchor"]) [data-testid="stElementContainer"]:has([class*="-thead-anchor"]),
+div[data-testid="stHorizontalBlock"]:has(.bc-table-header-anchor) [data-testid="stElementContainer"]:has(.bc-table-header-anchor) {
+    position: absolute !important;
+    width: 0 !important;
+    height: 0 !important;
+    overflow: hidden !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    pointer-events: none !important;
+}
+
+div[data-testid="stHorizontalBlock"]:has(.bc-emp-thead-anchor) [data-testid="stMarkdownContainer"],
+div[data-testid="stHorizontalBlock"]:has([class*="-thead-anchor"]) [data-testid="stMarkdownContainer"],
+div[data-testid="stHorizontalBlock"]:has(.bc-table-header-anchor) [data-testid="stMarkdownContainer"] {
+    min-height: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    display: flex !important;
+    align-items: center !important;
+}
+
+div[data-testid="stHorizontalBlock"]:has(.bc-emp-thead-anchor) p,
+div[data-testid="stHorizontalBlock"]:has(.bc-emp-thead-anchor) span,
+div[data-testid="stHorizontalBlock"]:has(.bc-emp-thead-anchor) strong,
+div[data-testid="stHorizontalBlock"]:has([class*="-thead-anchor"]) p,
+div[data-testid="stHorizontalBlock"]:has([class*="-thead-anchor"]) span,
+div[data-testid="stHorizontalBlock"]:has([class*="-thead-anchor"]) strong,
+div[data-testid="stHorizontalBlock"]:has(.bc-table-header-anchor) p,
+div[data-testid="stHorizontalBlock"]:has(.bc-table-header-anchor) span,
+div[data-testid="stHorizontalBlock"]:has(.bc-table-header-anchor) strong {
+    color: #0f172a !important;
+    font-weight: 800 !important;
+    font-size: 0.85rem !important;
+    line-height: 1.25 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    opacity: 1 !important;
+}
