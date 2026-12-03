@@ -31,7 +31,30 @@ def run_query(query, params=None, fetch=False):
         conn.close()
 
 
-def _render_paginacion(df: pd.DataFrame, state_key: str, column_config: dict | None = None, page_size: int = PAGE_SIZE):
+def _render_titulo_con_ayuda(titulo: str, ayuda: str):
+    st.markdown(
+        f"""
+        <div style="display:flex; align-items:center; gap:8px; margin-bottom:2px;">
+            <h1 style="margin:0; padding:0; font-size:2rem; font-weight:700;">{titulo}</h1>
+            <span title="{ayuda}" style="
+                display:inline-flex; align-items:center; justify-content:center;
+                width:20px; height:20px; border-radius:50%;
+                border:1px solid #64748b; color:#475569;
+                font-size:12px; font-weight:700; cursor:help; user-select:none;
+            ">?</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _render_paginacion(
+    df: pd.DataFrame,
+    state_key: str,
+    column_config: dict | None = None,
+    page_size: int = PAGE_SIZE,
+    etiqueta_total: str = "registros",
+):
     total_filas = len(df)
     if total_filas == 0:
         return
@@ -56,7 +79,7 @@ def _render_paginacion(df: pd.DataFrame, state_key: str, column_config: dict | N
         column_config=column_config,
     )
 
-    c_prev, c_info, c_next = st.columns([1, 4, 1])
+    c_prev, c_info, c_next, c_total = st.columns([0.7, 3.3, 0.7, 2.3])
     with c_prev:
         if st.button("◀", key=f"{state_key}_prev", disabled=(pagina_actual <= 1), help="Página anterior"):
             st.session_state[state_key] = pagina_actual - 1
@@ -69,10 +92,157 @@ def _render_paginacion(df: pd.DataFrame, state_key: str, column_config: dict | N
         if st.button("▶", key=f"{state_key}_next", disabled=(pagina_actual >= total_paginas), help="Página siguiente"):
             st.session_state[state_key] = pagina_actual + 1
             st.rerun()
+    with c_total:
+        st.caption(f"**{etiqueta_total.capitalize()}:** {total_filas}")
+
+
+def _preparar_consolidado_empleados(df_marc: pd.DataFrame) -> tuple[list[dict], pd.DataFrame]:
+    """Agrupa marcaciones por empleado (Nombre + PIN) y ordena sus marcas por Área física y Fecha."""
+    if df_marc is None or df_marc.empty:
+        return [], pd.DataFrame()
+
+    m = df_marc.copy()
+    m["fecha_hora_dt"] = pd.to_datetime(m["fecha_hora"], errors="coerce")
+    m["fecha_str"] = m["fecha_hora_dt"].dt.strftime("%Y-%m-%d").fillna("Sin fecha")
+    m["pin_limpio"] = m["cedula"].fillna("").astype(str).str.strip()
+    m["nombre_limpio"] = m["empleado"].fillna("Desconocido / Sin Registro").astype(str).str.strip()
+    m["area_grp"] = (
+        m["area_biometrico"]
+        .where(
+            m["area_biometrico"].notna()
+            & (m["area_biometrico"].astype(str).str.strip() != "")
+            & (m["area_biometrico"].astype(str).str.upper() != "N/D"),
+            "Sin Área",
+        )
+        .fillna("Sin Área")
+        .astype(str)
+        .str.strip()
+    )
+    m.loc[m["area_grp"] == "", "area_grp"] = "Sin Área"
+
+    m = m.sort_values(
+        by=["nombre_limpio", "pin_limpio", "area_grp", "fecha_hora_dt"],
+        ascending=[True, True, True, True],
+        na_position="last",
+    )
+
+    grupos_empleados: list[dict] = []
+    filas_excel: list[dict] = []
+
+    for (nombre_emp, pin_emp), emp_df in m.groupby(["nombre_limpio", "pin_limpio"], sort=False):
+        depto_val = (
+            str(emp_df["departamento"].dropna().iloc[0])
+            if not emp_df["departamento"].dropna().empty
+            else "Sin departamento"
+        )
+        cargo_val = str(emp_df["cargo"].dropna().iloc[0]) if not emp_df["cargo"].dropna().empty else "Sin cargo"
+
+        bloques_area_fecha: list[dict] = []
+        for (area_nom, fecha_dia), sub_df in emp_df.groupby(["area_grp", "fecha_str"], sort=False):
+            cols_detalle = [
+                c
+                for c in ["fecha_hora", "hacienda_ubicacion", "departamento", "cargo"]
+                if c in sub_df.columns
+            ]
+            bloques_area_fecha.append({
+                "area": area_nom,
+                "fecha": fecha_dia,
+                "df_marcas": sub_df[cols_detalle].copy(),
+                "total": len(sub_df),
+            })
+
+            for _, fila_m in sub_df.iterrows():
+                fh_txt = (
+                    fila_m["fecha_hora_dt"].strftime("%Y-%m-%d %H:%M:%S")
+                    if pd.notna(fila_m["fecha_hora_dt"])
+                    else str(fila_m["fecha_hora"])
+                )
+                filas_excel.append({
+                    "empleado": nombre_emp,
+                    "cedula": pin_emp,
+                    "hacienda_ubicacion": fila_m.get("hacienda_ubicacion", ""),
+                    "area_consolidada": area_nom,
+                    "departamento": depto_val,
+                    "cargo": cargo_val,
+                    "fecha": fecha_dia,
+                    "fecha_hora": fh_txt,
+                })
+
+        grupos_empleados.append({
+            "nombre": nombre_emp,
+            "pin": pin_emp,
+            "departamento": depto_val,
+            "cargo": cargo_val,
+            "total_marcas": len(emp_df),
+            "bloques": bloques_area_fecha,
+        })
+
+    return grupos_empleados, pd.DataFrame(filas_excel)
+
+
+def _render_consolidado_por_empleado(
+    grupos_empleados: list[dict],
+    state_key: str = "rep_cons_page",
+    page_size: int = PAGE_SIZE,
+):
+    total_emps = len(grupos_empleados)
+    if total_emps == 0:
+        return
+
+    total_paginas = max(1, math.ceil(total_emps / page_size))
+    if state_key not in st.session_state:
+        st.session_state[state_key] = 1
+
+    if st.session_state[state_key] > total_paginas:
+        st.session_state[state_key] = total_paginas
+    if st.session_state[state_key] < 1:
+        st.session_state[state_key] = 1
+
+    pagina_actual = st.session_state[state_key]
+    inicio = (pagina_actual - 1) * page_size
+    fin = inicio + page_size
+
+    cols_cfg_detalle = {
+        "fecha_hora": "Fecha y Hora",
+        "hacienda_ubicacion": "Hacienda",
+        "departamento": "Departamento",
+        "cargo": "Rol / Cargo",
+    }
+
+    for emp in grupos_empleados[inicio:fin]:
+        titulo_emp = f"**{emp['nombre']}** — PIN: `{emp['pin']}`  |  Marcaciones: **{emp['total_marcas']}**"
+        with st.expander(titulo_emp, expanded=False):
+            st.caption(f"Departamento: {emp['departamento']}  •  Rol / Cargo: {emp['cargo']}")
+            for bloque in emp["bloques"]:
+                st.markdown(
+                    f"**Área (Biométrico):** `{bloque['area']}` — **Fecha:** `{bloque['fecha']}` ({bloque['total']} marcación(es))"
+                )
+                st.dataframe(
+                    bloque["df_marcas"],
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config=cols_cfg_detalle,
+                )
+
+    c_prev, c_info, c_next, c_total = st.columns([0.7, 3.3, 0.7, 2.3])
+    with c_prev:
+        if st.button("◀", key=f"{state_key}_prev", disabled=(pagina_actual <= 1), help="Página anterior"):
+            st.session_state[state_key] = pagina_actual - 1
+            st.rerun()
+    with c_info:
+        st.caption(
+            f"Mostrando {inicio + 1}–{min(fin, total_emps)} de {total_emps} colaboradores | Página {pagina_actual} de {total_paginas}"
+        )
+    with c_next:
+        if st.button("▶", key=f"{state_key}_next", disabled=(pagina_actual >= total_paginas), help="Página siguiente"):
+            st.session_state[state_key] = pagina_actual + 1
+            st.rerun()
+    with c_total:
+        st.caption(f"**Colaboradores:** {total_emps}")
 
 
 def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
-    """Construye la consulta de inconsistencias aplicando filtros de hacienda, área e incidencia en SQL."""
+    """Construye la consulta de inconsistencias aplicando filtros de hacienda, área física e incidencia en SQL."""
     filtros_inc_marcas = ["(sin_registro_maestro OR MOD(total_marcas, 2) <> 0)"]
     params_inc_marcas = []
 
@@ -81,7 +251,7 @@ def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
         params_inc_marcas.append(int(hac_id))
 
     if area_filtro and area_filtro != "Todas las áreas":
-        filtros_inc_marcas.append("area = %s::text")
+        filtros_inc_marcas.append("UPPER(area) = UPPER(%s::text)")
         params_inc_marcas.append(str(area_filtro))
 
     if tipo_inc == "Marcación sin registro (PIN desconocido)":
@@ -97,7 +267,7 @@ def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
         params_ausencias.append(int(hac_id))
 
     if area_filtro and area_filtro != "Todas las áreas":
-        filtros_ausencias.append("eh.area_autorizada = %s::text")
+        filtros_ausencias.append("UPPER(COALESCE(eh.area_autorizada, '')) = UPPER(%s::text)")
         params_ausencias.append(str(area_filtro))
 
     incluir_marcas = tipo_inc in (
@@ -122,10 +292,9 @@ def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
                 pin,
                 colaborador,
                 hacienda,
+                area,
                 departamento,
                 cargo,
-                area,
-                dispositivo_sn,
                 total_marcas,
                 primera_marca::text AS primera_marca,
                 ultima_marca::text AS ultima_marca,
@@ -148,10 +317,9 @@ def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
                 e.pin,
                 e.nombres AS colaborador,
                 emp.nombre AS hacienda,
+                COALESCE(eh.area_autorizada, 'Sin Área') AS area,
                 COALESCE(dept.nombre, 'Sin departamento') AS departamento,
                 COALESCE(cg.nombre, 'Sin cargo') AS cargo,
-                eh.area_autorizada AS area,
-                'Sin marcación en el día'::text AS dispositivo_sn,
                 0::bigint AS total_marcas,
                 NULL::text AS primera_marca,
                 NULL::text AS ultima_marca,
@@ -217,10 +385,9 @@ def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
                 COALESCE(e.nombres, 'Desconocido / Sin Registro') AS colaborador,
                 COALESCE(emp.nombre, 'Sin Hacienda') AS hacienda,
                 COALESCE(emp.id, e.empacadora_id) AS hacienda_id,
+                COALESCE(d.rol, 'Sin Área') AS area,
                 COALESCE(dept.nombre, 'Sin departamento') AS departamento,
                 COALESCE(cg.nombre, 'Sin cargo') AS cargo,
-                COALESCE(d.rol, e.area, 'Sin Área') AS area,
-                COALESCE(CONCAT(d.nombre, ' (', m.sn_dispositivo, ')'), m.sn_dispositivo) AS dispositivo_sn,
                 COUNT(*) AS total_marcas,
                 MIN(m.fecha_hora) AS primera_marca,
                 MAX(m.fecha_hora) AS ultima_marca,
@@ -271,10 +438,9 @@ def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
                 COALESCE(e.nombres, 'Desconocido / Sin Registro'),
                 COALESCE(emp.nombre, 'Sin Hacienda'),
                 COALESCE(emp.id, e.empacadora_id),
+                COALESCE(d.rol, 'Sin Área'),
                 COALESCE(dept.nombre, 'Sin departamento'),
                 COALESCE(cg.nombre, 'Sin cargo'),
-                COALESCE(d.rol, e.area, 'Sin Área'),
-                COALESCE(CONCAT(d.nombre, ' (', m.sn_dispositivo, ')'), m.sn_dispositivo),
                 COALESCE(reg.tolerancia_entrada_min, 0),
                 COALESCE(reg.tolerancia_salida_min, 0),
                 (e.pin IS NULL)
@@ -291,8 +457,10 @@ def construir_sql_inconsistencias(hac_id=None, area_filtro=None, tipo_inc=None):
 
 
 def render():
-    st.title("Reportes y Auditoría")
-    st.caption("Generación de reportes detallados de personal")
+    _render_titulo_con_ayuda(
+        "Reportes y Auditoría",
+        "Generación de reportes detallados de personal",
+    )
 
     df_companias = run_query("""
         SELECT id, nombre
@@ -309,28 +477,7 @@ def render():
         ORDER BY c.nombre ASC, e.codigo ASC;
     """, fetch=True)
 
-    df_dispositivos = run_query("""
-        SELECT
-            d.sn,
-            d.nombre AS dispositivo,
-            d.rol,
-            d.empacadora_id,
-            COALESCE(emp.codigo, '') AS codigo_hac,
-            COALESCE(emp.nombre, 'Sin Hacienda') AS nombre_hac
-        FROM dispositivos d
-        LEFT JOIN empacadoras emp ON d.empacadora_id = emp.id
-        ORDER BY nombre_hac ASC, d.rol ASC, d.nombre ASC;
-    """, fetch=True)
-
-    df_areas_base = run_query("""
-        SELECT DISTINCT UPPER(TRIM(area)) AS area
-        FROM empleados
-        WHERE area IS NOT NULL AND TRIM(area) <> ''
-        UNION
-        SELECT DISTINCT UPPER(TRIM(nombre)) AS area
-        FROM departamentos
-        WHERE activo = TRUE AND nombre IS NOT NULL AND TRIM(nombre) <> ''
-        UNION
+    df_areas_fisicas = run_query("""
         SELECT DISTINCT UPPER(TRIM(rol)) AS area
         FROM dispositivos
         WHERE rol IS NOT NULL AND TRIM(rol) <> ''
@@ -344,26 +491,36 @@ def render():
         WHERE area_autorizada IS NOT NULL AND TRIM(area_autorizada) <> '' AND UPPER(TRIM(area_autorizada)) <> 'GENERAL'
         ORDER BY area ASC;
     """, fetch=True)
-    areas_disponibles = df_areas_base["area"].tolist() if not df_areas_base.empty else []
+    areas_fisicas = df_areas_fisicas["area"].tolist() if not df_areas_fisicas.empty else []
 
-    tab_rep_emps, tab_rep_marc, tab_rep_inc = st.tabs([
+    df_departamentos = run_query("""
+        SELECT DISTINCT TRIM(nombre) AS departamento
+        FROM departamentos
+        WHERE activo = TRUE AND nombre IS NOT NULL AND TRIM(nombre) <> ''
+        ORDER BY departamento ASC;
+    """, fetch=True)
+    departamentos_disponibles = (
+        df_departamentos["departamento"].tolist() if not df_departamentos.empty else []
+    )
+
+    tab_rep_emps, tab_rep_marc, tab_rep_cons, tab_rep_inc = st.tabs([
         "Empleados por Área / Hacienda",
         "Marcaciones (Asistencia / Comedor)",
+        "Consolidado por Empleado",
         "Inconsistencias y Ausencias",
     ])
 
     # --------------------------------------------------------------------------
-    # PESTAÑA 1: REPORTE DE EMPLEADOS POR ÁREA / HACIENDA (MÁX. 10 POR PÁGINA)
+    # PESTAÑA 1: EMPLEADOS POR ÁREA / HACIENDA
     # --------------------------------------------------------------------------
     with tab_rep_emps:
-        st.subheader("Filtrar Personal y Autorizaciones")
         df_resultado_emps = pd.DataFrame()
         filtros_emps = {}
 
         if df_haciendas.empty:
             st.caption("No hay haciendas registradas en el sistema.")
         else:
-            col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns(5)
+            col_f1, col_f2, col_f3, col_f4, col_f5 = st.columns([1.2, 1.4, 1.3, 1.3, 1.3])
 
             with col_f1:
                 comp_opts = {"Todas las empresas": None}
@@ -380,35 +537,16 @@ def render():
                 hac_opts = {"Todas las haciendas": None}
                 for _, r in df_hac_filtradas.iterrows():
                     hac_opts[f"[{r['codigo']}] {r['nombre']}"] = int(r["id"])
-                sel_hac_lbl = st.selectbox("Hacienda / Localidad:", list(hac_opts.keys()), key="rep_emp_hac")
+                sel_hac_lbl = st.selectbox("Hacienda:", list(hac_opts.keys()), key="rep_emp_hac")
                 hac_id_filtro = hac_opts[sel_hac_lbl]
 
             with col_f3:
-                ubic_opts = {"Todas las ubicaciones": None}
-                df_disp_filtrados = df_dispositivos
-                if hac_id_filtro is not None:
-                    df_disp_filtrados = df_dispositivos[df_dispositivos["empacadora_id"] == hac_id_filtro]
-
-                for _, r in df_disp_filtrados.iterrows():
-                    h_id = int(r["empacadora_id"]) if pd.notna(r["empacadora_id"]) else None
-                    rol_val = str(r["rol"] or "").strip().upper()
-                    cod_hac = str(r["codigo_hac"] or "").strip()
-                    nom_hac = str(r["nombre_hac"] or "Sin Hacienda").strip()
-                    nom_disp = str(r["dispositivo"] or "").strip()
-                    prefijo = f"[{cod_hac}] " if cod_hac else ""
-                    etiqueta = f"{prefijo}{nom_hac} + {rol_val.title()} ({nom_disp})"
-                    ubic_opts[etiqueta] = ("DISPOSITIVO", h_id, rol_val, str(r["sn"]))
-
-                for rol_rapido in areas_disponibles:
-                    etiqueta_rol = f"Área / Localidad: {rol_rapido.title()}"
-                    ubic_opts[etiqueta_rol] = ("ROL", hac_id_filtro, rol_rapido, None)
-
-                sel_ubic_lbl = st.selectbox("Ubicación del biométrico:", list(ubic_opts.keys()), key="rep_emp_ubic")
-                ubic_filtro = ubic_opts[sel_ubic_lbl]
+                area_opts = ["Todas las áreas"] + areas_fisicas
+                sel_area_emp = st.selectbox("Área (Biométrico):", area_opts, key="rep_emp_area")
 
             with col_f4:
-                area_opts = ["Todas las áreas"] + areas_disponibles
-                sel_area = st.selectbox("Área / Localidad:", area_opts, key="rep_emp_area")
+                depto_opts = ["Todos los departamentos"] + departamentos_disponibles
+                sel_depto_emp = st.selectbox("Departamento:", depto_opts, key="rep_emp_depto")
 
             with col_f5:
                 busqueda_cedula = st.text_input(
@@ -420,8 +558,8 @@ def render():
             filtros_emps = {
                 "empresa": sel_comp_lbl,
                 "hacienda": sel_hac_lbl,
-                "ubicacion": sel_ubic_lbl,
-                "area": sel_area,
+                "area_biometrico": sel_area_emp,
+                "departamento": sel_depto_emp,
                 "cedula_pin": busqueda_cedula.strip(),
             }
 
@@ -429,12 +567,12 @@ def render():
                 SELECT DISTINCT
                     emp.pin AS cedula,
                     emp.nombres,
+                    STRING_AGG(DISTINCT CONCAT('[', e_hac.codigo, '] ', e_hac.nombre), ', ') AS haciendas_autorizadas,
+                    COALESCE(STRING_AGG(DISTINCT NULLIF(TRIM(eh.area_autorizada), ''), ', '), 'Sin Área') AS area,
                     COALESCE(dept.nombre, 'Sin departamento') AS departamento,
                     COALESCE(cg.nombre, 'Sin cargo') AS cargo,
-                    COALESCE(emp.area, dept.nombre, 'Sin área') AS area,
                     emp.fecha_contratacion,
-                    emp.activo,
-                    STRING_AGG(DISTINCT CONCAT('[', e_hac.codigo, '] ', e_hac.nombre), ', ') AS haciendas_autorizadas
+                    emp.activo
                 FROM empleados emp
                 LEFT JOIN departamentos dept ON emp.departamento_id = dept.id
                 LEFT JOIN cargos cg ON emp.cargo_id = cg.id
@@ -453,76 +591,30 @@ def render():
                 conds.append("emp.pin IN (SELECT pin_empleado FROM empleado_haciendas WHERE empacadora_id = %s::int)")
                 params_emp.append(int(hac_id_filtro))
 
-            if ubic_filtro is not None:
-                modo_ubic, ubic_hac_id, ubic_rol, ubic_sn = ubic_filtro
-                if modo_ubic == "DISPOSITIVO" and ubic_sn:
-                    sub_conds = ["m_u.sn_dispositivo = %s::text"]
-                    sub_params = [str(ubic_sn)]
-                    if ubic_hac_id is not None:
-                        sub_conds.append("d_u.empacadora_id = %s::int")
-                        sub_params.append(int(ubic_hac_id))
-                    conds.append(f"""
-                        (
-                            EXISTS (
-                                SELECT 1
-                                FROM marcaciones m_u
-                                JOIN dispositivos d_u ON m_u.sn_dispositivo = d_u.sn
-                                WHERE fn_resolver_empleado_pin(m_u.pin_empleado) = emp.pin
-                                  AND {" AND ".join(sub_conds)}
-                            )
-                            OR (
-                                UPPER(COALESCE(emp.area, '')) = UPPER(%s::text)
-                                OR UPPER(COALESCE(dept.nombre, '')) = UPPER(%s::text)
-                            )
-                        )
-                    """)
-                    params_emp.extend(sub_params)
-                    params_emp.extend([str(ubic_rol), str(ubic_rol)])
-                elif ubic_rol:
-                    rol_str = str(ubic_rol).upper()
-                    sub_conds = ["UPPER(COALESCE(d_r.rol, '')) = %s::text"]
-                    sub_params = [rol_str]
-                    if ubic_hac_id is not None:
-                        sub_conds.append("d_r.empacadora_id = %s::int")
-                        sub_params.append(int(ubic_hac_id))
-
-                    conds.append(f"""
-                        (
-                            UPPER(COALESCE(emp.area, '')) = %s::text
-                            OR UPPER(COALESCE(dept.nombre, '')) = %s::text
-                            OR EXISTS (
-                                SELECT 1
-                                FROM empleado_haciendas eh_r
-                                WHERE eh_r.pin_empleado = emp.pin
-                                  AND UPPER(COALESCE(eh_r.area_autorizada, '')) = %s::text
-                            )
-                            OR EXISTS (
-                                SELECT 1
-                                FROM marcaciones m_r
-                                JOIN dispositivos d_r ON m_r.sn_dispositivo = d_r.sn
-                                WHERE fn_resolver_empleado_pin(m_r.pin_empleado) = emp.pin
-                                  AND {" AND ".join(sub_conds)}
-                            )
-                        )
-                    """)
-                    params_emp.extend([rol_str, rol_str, rol_str])
-                    params_emp.extend(sub_params)
-
-            if sel_area != "Todas las áreas":
-                area_str = str(sel_area).upper()
+            if sel_area_emp != "Todas las áreas":
+                area_str = str(sel_area_emp).upper()
                 conds.append("""
                     (
-                        UPPER(COALESCE(emp.area, '')) = %s::text
-                        OR UPPER(COALESCE(dept.nombre, '')) = %s::text
-                        OR EXISTS (
+                        EXISTS (
                             SELECT 1
                             FROM empleado_haciendas eh_a
                             WHERE eh_a.pin_empleado = emp.pin
                               AND UPPER(COALESCE(eh_a.area_autorizada, '')) = %s::text
                         )
+                        OR EXISTS (
+                            SELECT 1
+                            FROM marcaciones m_a
+                            JOIN dispositivos d_a ON m_a.sn_dispositivo = d_a.sn
+                            WHERE fn_resolver_empleado_pin(m_a.pin_empleado) = emp.pin
+                              AND UPPER(COALESCE(d_a.rol, '')) = %s::text
+                        )
                     )
                 """)
-                params_emp.extend([area_str, area_str, area_str])
+                params_emp.extend([area_str, area_str])
+
+            if sel_depto_emp != "Todos los departamentos":
+                conds.append("UPPER(COALESCE(dept.nombre, '')) = UPPER(%s::text)")
+                params_emp.append(str(sel_depto_emp))
 
             if busqueda_cedula.strip():
                 conds.append("(emp.pin ILIKE %s::text OR COALESCE(emp.cedula, '') ILIKE %s::text)")
@@ -533,28 +625,28 @@ def render():
                 sql_emp += " WHERE " + " AND ".join(conds)
 
             sql_emp += (
-                " GROUP BY emp.pin, emp.nombres, dept.nombre, cg.nombre, emp.area, emp.fecha_contratacion, emp.activo"
+                " GROUP BY emp.pin, emp.nombres, dept.nombre, cg.nombre, emp.fecha_contratacion, emp.activo"
                 " ORDER BY emp.nombres ASC;"
             )
             df_resultado_emps = run_query(sql_emp, tuple(params_emp) if params_emp else None, fetch=True)
 
             if not df_resultado_emps.empty:
-                st.caption(f"Total colaboradores encontrados: {len(df_resultado_emps)} (máximo {PAGE_SIZE} por página)")
                 cols_emp_cfg = {
                     "cedula": "Cédula / PIN",
                     "nombres": "Apellidos y Nombres",
+                    "haciendas_autorizadas": "Haciendas Autorizadas",
+                    "area": "Área (Biométrico)",
                     "departamento": "Departamento",
-                    "cargo": "Cargo",
-                    "area": "Área / Localidad",
+                    "cargo": "Rol / Cargo",
                     "fecha_contratacion": "Fecha Contratación",
                     "activo": "Activo",
-                    "haciendas_autorizadas": "Haciendas Autorizadas",
                 }
                 _render_paginacion(
                     df_resultado_emps,
                     state_key="rep_emp_page",
                     column_config=cols_emp_cfg,
                     page_size=PAGE_SIZE,
+                    etiqueta_total="colaboradores",
                 )
                 excel_emp_buf, excel_emp_name = generar_excel_reporte_df(
                     df_resultado_emps,
@@ -580,17 +672,16 @@ def render():
         )
 
     # --------------------------------------------------------------------------
-    # PESTAÑA 2: REPORTE DE MARCACIONES (ASISTENCIA / COMEDOR)
+    # PESTAÑA 2: MARCACIONES (ASISTENCIA / COMEDOR)
     # --------------------------------------------------------------------------
     with tab_rep_marc:
-        st.subheader("Auditoría de Marcaciones (Empaque vs Comedor)")
         df_resultado_marc = pd.DataFrame()
         filtros_marc = {}
 
         if df_haciendas.empty:
             st.caption("No hay haciendas registradas en el sistema.")
         else:
-            c_m1, c_m2, c_m3, c_m4 = st.columns(4)
+            c_m1, c_m2, c_m3, c_m4, c_m5, c_m6 = st.columns([1.15, 1.15, 1.4, 1.3, 1.2, 1.3])
             with c_m1:
                 f_ini = st.date_input("Fecha Desde:", value=date.today(), key="rep_f_ini")
             with c_m2:
@@ -599,40 +690,39 @@ def render():
                 hac_marc_opts = {"Todas las haciendas": None}
                 for _, r in df_haciendas.iterrows():
                     hac_marc_opts[f"[{r['codigo']}] {r['nombre']}"] = int(r["id"])
-                sel_hac_m_lbl = st.selectbox("Hacienda Ubicación:", list(hac_marc_opts.keys()), key="rep_marc_hac")
+                sel_hac_m_lbl = st.selectbox("Hacienda:", list(hac_marc_opts.keys()), key="rep_marc_hac")
                 hac_m_id = hac_marc_opts[sel_hac_m_lbl]
             with c_m4:
-                rol_opts = ["Todos los roles"] + areas_disponibles
-                sel_rol = st.selectbox("Área / Rol del Dispositivo:", rol_opts, key="rep_marc_rol")
-
-            c_m5, c_m6 = st.columns(2)
+                area_marc_opts = ["Todas las áreas"] + areas_fisicas
+                sel_area_m = st.selectbox("Área (Biométrico):", area_marc_opts, key="rep_marc_area")
             with c_m5:
                 filtro_cedula_marc = st.text_input(
-                    "Filtrar por Cédula / PIN específico (Opcional):",
+                    "Cédula / PIN:",
                     placeholder="Ej: 0912345678",
                     key="rep_marc_cedula",
                 )
             with c_m6:
-                area_marc_opts = ["Todas las áreas"] + areas_disponibles
-                sel_area_m = st.selectbox("Área del Colaborador:", area_marc_opts, key="rep_marc_area")
+                depto_marc_opts = ["Todos los departamentos"] + departamentos_disponibles
+                sel_depto_m = st.selectbox("Departamento:", depto_marc_opts, key="rep_marc_depto")
 
             filtros_marc = {
                 "desde": f_ini,
                 "hasta": f_fin,
                 "hacienda": sel_hac_m_lbl,
-                "rol_dispositivo": sel_rol,
-                "area_empleado": sel_area_m,
+                "area_biometrico": sel_area_m,
+                "departamento": sel_depto_m,
                 "cedula_pin": filtro_cedula_marc.strip(),
             }
 
             sql_marc = """
-                SELECT m.fecha_hora, m.pin_empleado AS cedula,
-                       COALESCE(e.nombres, 'Desconocido / Sin Registro') AS empleado,
-                       COALESCE(dept.nombre, 'Sin departamento') AS departamento,
-                       COALESCE(cg.nombre, 'Sin cargo') AS cargo,
-                       COALESCE(e.area, 'N/D') AS area_empleado,
-                       d.nombre AS dispositivo, d.rol AS rol_dispositivo,
-                       emp.nombre AS hacienda_ubicacion, m.estado_verificacion
+                SELECT
+                    m.fecha_hora,
+                    m.pin_empleado AS cedula,
+                    COALESCE(e.nombres, 'Desconocido / Sin Registro') AS empleado,
+                    COALESCE(emp.nombre, 'Sin Hacienda') AS hacienda_ubicacion,
+                    COALESCE(d.rol, 'Sin Área') AS area_biometrico,
+                    COALESCE(dept.nombre, 'Sin departamento') AS departamento,
+                    COALESCE(cg.nombre, 'Sin cargo') AS cargo
                 FROM marcaciones m
                 LEFT JOIN empleados e ON e.pin = fn_resolver_empleado_pin(m.pin_empleado)
                 LEFT JOIN departamentos dept ON e.departamento_id = dept.id
@@ -650,18 +740,18 @@ def render():
                 conds_m.append("d.empacadora_id = %s::int")
                 params_m.append(int(hac_m_id))
 
-            if sel_rol != "Todos los roles":
+            if sel_area_m != "Todas las áreas":
                 conds_m.append("UPPER(COALESCE(d.rol, '')) = UPPER(%s::text)")
-                params_m.append(str(sel_rol))
+                params_m.append(str(sel_area_m))
 
             if filtro_cedula_marc.strip():
                 conds_m.append("(m.pin_empleado ILIKE %s::text OR COALESCE(e.cedula, '') ILIKE %s::text)")
                 termino_m = f"%{filtro_cedula_marc.strip()}%"
                 params_m.extend([termino_m, termino_m])
 
-            if sel_area_m != "Todas las áreas":
-                conds_m.append("UPPER(COALESCE(e.area, '')) = UPPER(%s::text)")
-                params_m.append(str(sel_area_m))
+            if sel_depto_m != "Todos los departamentos":
+                conds_m.append("UPPER(COALESCE(dept.nombre, '')) = UPPER(%s::text)")
+                params_m.append(str(sel_depto_m))
 
             if conds_m:
                 sql_marc += " WHERE " + " AND ".join(conds_m)
@@ -670,24 +760,21 @@ def render():
             df_resultado_marc = run_query(sql_marc, tuple(params_m), fetch=True)
 
             if not df_resultado_marc.empty:
-                st.caption(f"Marcaciones encontradas: {len(df_resultado_marc)}")
                 cols_marc_cfg = {
                     "fecha_hora": "Fecha y Hora",
                     "cedula": "Cédula / PIN",
                     "empleado": "Colaborador",
+                    "hacienda_ubicacion": "Hacienda",
+                    "area_biometrico": "Área (Biométrico)",
                     "departamento": "Departamento",
-                    "cargo": "Cargo",
-                    "area_empleado": "Área de Trabajo",
-                    "dispositivo": "Reloj Biométrico",
-                    "rol_dispositivo": "Rol",
-                    "hacienda_ubicacion": "Hacienda Ubicación",
-                    "estado_verificacion": "Estado",
+                    "cargo": "Rol / Cargo",
                 }
                 _render_paginacion(
                     df_resultado_marc,
                     state_key="rep_marc_page",
                     column_config=cols_marc_cfg,
                     page_size=PAGE_SIZE,
+                    etiqueta_total="marcaciones encontradas",
                 )
                 excel_marc_buf, excel_marc_name = generar_excel_reporte_df(
                     df_resultado_marc,
@@ -713,18 +800,150 @@ def render():
         )
 
     # --------------------------------------------------------------------------
-    # PESTAÑA 3: INCONSISTENCIAS, MARCACIONES SIN REGISTRO Y AUSENCIAS
+    # PESTAÑA 3: CONSOLIDADO POR EMPLEADO (NOMBRE + PIN, ÁREA Y FECHA)
+    # --------------------------------------------------------------------------
+    with tab_rep_cons:
+        df_resultado_cons = pd.DataFrame()
+        filtros_cons = {}
+
+        if df_haciendas.empty:
+            st.caption("No hay haciendas registradas en el sistema.")
+        else:
+            c_c1, c_c2, c_c3, c_c4, c_c5, c_c6 = st.columns([1.15, 1.15, 1.4, 1.3, 1.2, 1.3])
+            with c_c1:
+                f_c_ini = st.date_input("Fecha Desde:", value=date.today(), key="rep_c_f_ini")
+            with c_c2:
+                f_c_fin = st.date_input("Fecha Hasta:", value=date.today(), key="rep_c_f_fin")
+            with c_c3:
+                hac_c_opts = {"Todas las haciendas": None}
+                for _, r in df_haciendas.iterrows():
+                    hac_c_opts[f"[{r['codigo']}] {r['nombre']}"] = int(r["id"])
+                sel_hac_c_lbl = st.selectbox("Hacienda:", list(hac_c_opts.keys()), key="rep_c_hac")
+                hac_c_id = hac_c_opts[sel_hac_c_lbl]
+            with c_c4:
+                area_c_opts = ["Todas las áreas"] + areas_fisicas
+                sel_c_area = st.selectbox("Área (Biométrico):", area_c_opts, key="rep_c_area")
+            with c_c5:
+                filtro_cedula_c = st.text_input(
+                    "Cédula / PIN:",
+                    placeholder="Ej: 0912345678",
+                    key="rep_c_cedula",
+                )
+            with c_c6:
+                depto_c_opts = ["Todos los departamentos"] + departamentos_disponibles
+                sel_depto_c = st.selectbox("Departamento:", depto_c_opts, key="rep_c_depto")
+
+            filtros_cons = {
+                "desde": f_c_ini,
+                "hasta": f_c_fin,
+                "hacienda": sel_hac_c_lbl,
+                "area_biometrico": sel_c_area,
+                "departamento": sel_depto_c,
+                "cedula_pin": filtro_cedula_c.strip(),
+            }
+
+            if f_c_ini > f_c_fin:
+                st.warning("La fecha 'Desde' no puede ser mayor que 'Hasta'.")
+            else:
+                sql_cons = """
+                    SELECT
+                        m.fecha_hora,
+                        m.pin_empleado AS cedula,
+                        COALESCE(e.nombres, 'Desconocido / Sin Registro') AS empleado,
+                        COALESCE(emp.nombre, 'Sin Hacienda') AS hacienda_ubicacion,
+                        COALESCE(d.rol, 'Sin Área') AS area_biometrico,
+                        COALESCE(dept.nombre, 'Sin departamento') AS departamento,
+                        COALESCE(cg.nombre, 'Sin cargo') AS cargo
+                    FROM marcaciones m
+                    LEFT JOIN empleados e ON e.pin = fn_resolver_empleado_pin(m.pin_empleado)
+                    LEFT JOIN departamentos dept ON e.departamento_id = dept.id
+                    LEFT JOIN cargos cg ON e.cargo_id = cg.id
+                    LEFT JOIN dispositivos d ON m.sn_dispositivo = d.sn
+                    LEFT JOIN empacadoras emp ON d.empacadora_id = emp.id
+                """
+                conds_c = [
+                    "m.fecha_hora::date >= %s::date",
+                    "m.fecha_hora::date <= %s::date",
+                ]
+                params_c = [f_c_ini, f_c_fin]
+
+                if hac_c_id is not None:
+                    conds_c.append("d.empacadora_id = %s::int")
+                    params_c.append(int(hac_c_id))
+
+                if sel_c_area != "Todas las áreas":
+                    conds_c.append("UPPER(COALESCE(d.rol, '')) = UPPER(%s::text)")
+                    params_c.append(str(sel_c_area))
+
+                if filtro_cedula_c.strip():
+                    conds_c.append("(m.pin_empleado ILIKE %s::text OR COALESCE(e.cedula, '') ILIKE %s::text)")
+                    termino_c = f"%{filtro_cedula_c.strip()}%"
+                    params_c.extend([termino_c, termino_c])
+
+                if sel_depto_c != "Todos los departamentos":
+                    conds_c.append("UPPER(COALESCE(dept.nombre, '')) = UPPER(%s::text)")
+                    params_c.append(str(sel_depto_c))
+
+                if conds_c:
+                    sql_cons += " WHERE " + " AND ".join(conds_c)
+
+                sql_cons += " ORDER BY m.fecha_hora ASC;"
+                df_raw_cons = run_query(sql_cons, tuple(params_c), fetch=True)
+
+                grupos_emp, df_resultado_cons = _preparar_consolidado_empleados(df_raw_cons)
+
+                if grupos_emp:
+                    _render_consolidado_por_empleado(
+                        grupos_emp,
+                        state_key="rep_cons_page",
+                        page_size=PAGE_SIZE,
+                    )
+
+                    cols_cons_excel = {
+                        "empleado": "Apellidos y Nombres",
+                        "cedula": "Cédula / PIN",
+                        "hacienda_ubicacion": "Hacienda",
+                        "area_consolidada": "Área (Biométrico)",
+                        "departamento": "Departamento",
+                        "cargo": "Rol / Cargo",
+                        "fecha": "Fecha",
+                        "fecha_hora": "Fecha y Hora",
+                    }
+                    excel_cons_buf, excel_cons_name = generar_excel_reporte_df(
+                        df_resultado_cons,
+                        nombre_base=f"Consolidado_Empleados_{f_c_ini}_{f_c_fin}",
+                        titulo_hoja="Consolidado_Empleados",
+                        column_labels=cols_cons_excel,
+                    )
+                    st.download_button(
+                        label="📥 Descargar Consolidado por Empleado (Excel)",
+                        data=excel_cons_buf,
+                        file_name=excel_cons_name,
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key="dl_rep_cons_xlsx",
+                    )
+                else:
+                    st.caption("No se registran marcaciones para consolidar en el rango y filtros seleccionados.")
+
+        render_asistente_ollama(
+            "cons",
+            "Consolidado por Empleado",
+            df_resultado_cons,
+            filtros_activos=filtros_cons,
+        )
+
+    # --------------------------------------------------------------------------
+    # PESTAÑA 4: INCONSISTENCIAS, MARCACIONES SIN REGISTRO Y AUSENCIAS
     # --------------------------------------------------------------------------
     with tab_rep_inc:
         st.subheader("Inconsistencias, Marcaciones Sin Registro y Ausencias")
-        st.caption("Detecta PINs desconocidos, marcaciones impares (falta entrada o salida) y colaboradores activos sin marcación.")
         df_inc = pd.DataFrame()
         filtros_inc = {}
 
         if df_haciendas.empty:
             st.caption("No hay haciendas registradas en el sistema.")
         else:
-            c_i1, c_i2, c_i3 = st.columns(3)
+            c_i1, c_i2, c_i3, c_i4, c_i5 = st.columns([1.15, 1.15, 1.7, 1.4, 1.3])
             with c_i1:
                 f_inc_ini = st.date_input("Fecha Desde:", value=date.today(), key="rep_inc_desde")
             with c_i2:
@@ -740,8 +959,6 @@ def render():
                     ],
                     key="rep_inc_tipo",
                 )
-
-            c_i4, c_i5 = st.columns(2)
             with c_i4:
                 hac_inc_opts = {"Todas las haciendas": None}
                 for _, r in df_haciendas.iterrows():
@@ -749,15 +966,15 @@ def render():
                 sel_hac_i_lbl = st.selectbox("Hacienda:", list(hac_inc_opts.keys()), key="rep_inc_hac")
                 hac_i_id = hac_inc_opts[sel_hac_i_lbl]
             with c_i5:
-                area_inc_opts = ["Todas las áreas"] + areas_disponibles
-                sel_area_i = st.selectbox("Área:", area_inc_opts, key="rep_inc_area")
+                area_inc_opts = ["Todas las áreas"] + areas_fisicas
+                sel_area_i = st.selectbox("Área (Biométrico):", area_inc_opts, key="rep_inc_area")
 
             filtros_inc = {
                 "desde": f_inc_ini,
                 "hasta": f_inc_fin,
                 "tipo_incidencia": tipo_inc,
                 "hacienda": sel_hac_i_lbl,
-                "area": sel_area_i,
+                "area_biometrico": sel_area_i,
             }
 
             if f_inc_ini > f_inc_fin:
@@ -784,10 +1001,9 @@ def render():
                         "pin": "PIN / Cédula",
                         "colaborador": "Colaborador",
                         "hacienda": "Hacienda",
+                        "area": "Área (Biométrico)",
                         "departamento": "Departamento",
-                        "cargo": "Cargo",
-                        "area": "Área",
-                        "dispositivo_sn": "Dispositivo / SN",
+                        "cargo": "Rol / Cargo",
                         "total_marcas": "Total Marcas",
                         "primera_marca": "Primera Marca",
                         "ultima_marca": "Última Marca",
@@ -800,6 +1016,7 @@ def render():
                         state_key="rep_inc_page",
                         column_config=cols_inc_cfg,
                         page_size=PAGE_SIZE,
+                        etiqueta_total="incidencias",
                     )
                     excel_inc_buf, excel_inc_name = generar_excel_reporte_df(
                         df_inc,

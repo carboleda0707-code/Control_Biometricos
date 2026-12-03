@@ -1,6 +1,5 @@
 from datetime import date
 import importlib
-import math
 from pathlib import Path
 import sys
 
@@ -18,6 +17,8 @@ from views.empleados_servicios import (
     eliminar_empleado_con_baja_adms,
     get_areas_biometricos,
     get_biometricos_area,
+    guardar_conteo_biometria_manual,
+    guardar_foto_empleado_archivo,
     guardar_permisos_empleado,
     leer_cfg_emp,
     limpiar_pin_raw,
@@ -32,6 +33,11 @@ from views.empleados_servicios import (
     validar_cambio_pin_empleado,
     validar_operacion_empleado,
 )
+
+try:
+    from sync_biometricos import repartir_plantillas_empleado_a_permitidos
+except ImportError:
+    repartir_plantillas_empleado_a_permitidos = None  # type: ignore[assignment]
 
 POR_PAGINA = 10
 
@@ -56,6 +62,21 @@ def _obtener_modulo_cargos():
         except ImportError:
             continue
     return None
+
+
+def _repartir_plantillas_si_aplica(pin_empleado: str, activo: bool) -> str:
+    """Reparte plantillas guardadas en BD hacia los relojes autorizados del empleado si está activo."""
+    if not activo or not repartir_plantillas_empleado_a_permitidos:
+        return ""
+    try:
+        rep = repartir_plantillas_empleado_a_permitidos(pin_empleado=pin_empleado)
+        env_ok = int(rep.get("enviados_pull_ok") or 0)
+        enc_push = int(rep.get("encolados_push") or 0)
+        if env_ok > 0 or enc_push > 0:
+            return f" · Plantillas repartidas (PULL: {env_ok}, PUSH: {enc_push})"
+    except Exception as ex:
+        return f" · Aviso plantillas: {ex}"
+    return ""
 
 
 def _render_asignacion_area_biometricos_localidad(
@@ -177,8 +198,9 @@ def render():
     col_cargo_emp = resolver_columna_cargo_empleados(cols_emp)
     col_fecha_emp = resolver_columna_fecha_empleados(cols_emp)
     col_fecha_ing_emp = resolver_columna_fecha_ingreso_empleados(cols_emp)
+    base_dir = Path(str(leer_cfg_emp("BASE_DIR", "") or _RAIZ_PROYECTO))
 
-    h_left, h_dep, h_cg, h_right = st.columns([2.7, 1.25, 1.15, 1.4])
+    h_left, h_dep, h_cg, h_right = st.columns([2.7, 1.25, 1.15, 1.4], vertical_alignment="center")
     with h_left:
         st.markdown(
             '<span class="bc-emp-header-anchor"></span><div class="bc-emp-title">👥 Gestión de Empleados</div>',
@@ -218,9 +240,8 @@ def render():
         if df_sucursales.empty:
             st.info("No hay sucursales registradas en el sistema.")
         else:
-            c_f1, c_f2, c_f3 = st.columns([2, 1.5, 1.5])
+            c_f1, c_f2, c_f3 = st.columns([2, 1.5, 1.5], vertical_alignment="center")
             with c_f1:
-                st.markdown('<span class="bc-emp-filter-anchor"></span>', unsafe_allow_html=True)
                 busqueda_txt = st.text_input(
                     "Buscar por nombre, cédula o PIN...",
                     placeholder="🔍 Buscar por nombre, cédula o PIN...",
@@ -307,7 +328,7 @@ def render():
                 st.info("No hay empleados registrados para los criterios seleccionados.")
             else:
                 total_reg = len(df_empleados)
-                total_pags = max(1, math.ceil(total_reg / POR_PAGINA))
+                total_pags = max(1, (total_reg + POR_PAGINA - 1) // POR_PAGINA)
                 if st.session_state.emp_pagina > total_pags:
                     st.session_state.emp_pagina = 1
                 pag_actual = st.session_state.emp_pagina
@@ -319,7 +340,6 @@ def render():
                 pins_pag = df_pag["cedula_pin"].astype(str).tolist()
                 todos_pins_bd = df_empleados["cedula_pin"].astype(str).tolist()
                 mapa_bio = obtener_conteo_biometria(pins_pag, todos_pins_bd=todos_pins_bd)
-                base_dir = Path(str(leer_cfg_emp("BASE_DIR", "") or _RAIZ_PROYECTO))
 
                 hc0, hc1, hc2, hc3, hc4, hc5, hc6 = st.columns([0.65, 1.35, 2.3, 1.45, 1.05, 1.55, 1.05])
                 hc0.markdown('<span class="bc-emp-thead-anchor"></span>**Foto**', unsafe_allow_html=True)
@@ -472,6 +492,33 @@ def render():
                         e_fecha_ingreso = e_fecha_contrato
                     e_activo = st.checkbox("Empleado Activo", value=True, key="c_act")
 
+                st.markdown("#### 🖼️ Foto y Biometría Inicial")
+                cb1, cb2, cb3 = st.columns([2.0, 1.0, 1.0])
+                with cb1:
+                    c_foto_file = st.file_uploader(
+                        "Foto del Colaborador (JPG / PNG / WEBP)",
+                        type=["jpg", "jpeg", "png", "webp"],
+                        key="c_foto_file",
+                    )
+                with cb2:
+                    c_cant_huellas = st.number_input(
+                        "🖐️ Huellas",
+                        min_value=0,
+                        max_value=20,
+                        value=0,
+                        step=1,
+                        key="c_cant_huellas",
+                    )
+                with cb3:
+                    c_cant_rostros = st.number_input(
+                        "😊 Rostros",
+                        min_value=0,
+                        max_value=10,
+                        value=0,
+                        step=1,
+                        key="c_cant_rostros",
+                    )
+
                 st.divider()
                 asignaciones_crear = _render_asignacion_area_biometricos_localidad(
                     labels_suc=labels_suc,
@@ -509,6 +556,7 @@ def render():
                             pin_limpio = pin_eq_bd if pin_eq_bd else pin_ingresado
                             nombre_limpio = e_nombres.strip().upper()
                             area_principal_guardada = asignaciones_crear[0][1]
+                            foto_guardada = guardar_foto_empleado_archivo(c_foto_file, pin_limpio)
 
                             insert_cols = ["pin", "cedula", "nombres", "empacadora_id", "departamento_id", "area", "activo"]
                             insert_vals = [
@@ -528,6 +576,11 @@ def render():
                                 "area = EXCLUDED.area",
                                 "activo = EXCLUDED.activo",
                             ]
+
+                            if "foto_url" in cols_emp and foto_guardada:
+                                insert_cols.append("foto_url")
+                                insert_vals.append(foto_guardada)
+                                update_sets.append("foto_url = EXCLUDED.foto_url")
 
                             if col_cargo_emp:
                                 valor_cargo_bd = (
@@ -563,6 +616,12 @@ def render():
                                 tuple(insert_vals),
                             )
 
+                            guardar_conteo_biometria_manual(
+                                cur=cur,
+                                pin_limpio=pin_limpio,
+                                cant_huellas=int(c_cant_huellas),
+                                cant_rostros=int(c_cant_rostros),
+                            )
                             guardar_permisos_empleado(cur, pin_limpio, asignaciones_crear)
                             conn.commit()
                             cur.close()
@@ -575,10 +634,11 @@ def render():
                                 asignaciones=asignaciones_crear,
                                 activo=bool(e_activo),
                             )
+                            res_tpl = _repartir_plantillas_si_aplica(pin_limpio, bool(e_activo))
 
                             st.success(
                                 f"¡Empleado '{nombre_limpio}' (PIN {pin_limpio}) guardado con éxito con "
-                                f"{len(asignaciones_crear)} permiso(s) de Sucursal + Área!{res_sync}"
+                                f"{len(asignaciones_crear)} permiso(s) de Sucursal + Área!{res_sync}{res_tpl}"
                             )
 
                         except Exception as ex:
@@ -599,6 +659,7 @@ def render():
             st.rerun()
 
         pin_buscar = st.session_state.get("emp_editar_pin")
+        col_foto_ed_sql = ", emp.foto_url AS foto_url_val" if "foto_url" in cols_emp else ""
         extra_sel_cols = []
         if col_cargo_emp:
             extra_sel_cols.append(f"emp.{col_cargo_emp} AS cargo_val")
@@ -606,7 +667,7 @@ def render():
             extra_sel_cols.append(f"emp.{col_fecha_emp} AS fecha_contrato_val")
         if col_fecha_ing_emp and col_fecha_ing_emp != col_fecha_emp:
             extra_sel_cols.append(f"emp.{col_fecha_ing_emp} AS fecha_ingreso_val")
-        extra_sql = (", " + ", ".join(extra_sel_cols)) if extra_sel_cols else ""
+        extra_sql = (col_foto_ed_sql + (", " + ", ".join(extra_sel_cols) if extra_sel_cols else ""))
 
         df_emp_ed = (
             run_query(
@@ -631,6 +692,8 @@ def render():
 
             emp_actual = df_emp_ed.iloc[0]
             pin_target = str(emp_actual["pin"])
+            h_actual, r_actual = obtener_conteo_biometria([pin_target]).get(pin_target, (0, 0))
+            foto_actual_ref = str(emp_actual["foto_url_val"]) if "foto_url_val" in emp_actual and pd.notna(emp_actual["foto_url_val"]) else ""
 
             df_auth = run_query(
                 """
@@ -752,6 +815,36 @@ def render():
                         ee_fecha_ingreso = ee_fecha_contrato
                     ee_activo = st.checkbox("Empleado Activo", value=bool(emp_actual["activo"]), key=f"ed_act_{pin_target}")
 
+                st.markdown("#### 🖼️ Foto y Biometría del Colaborador")
+                edb1, edb2, edb3 = st.columns([2.0, 1.0, 1.0])
+                with edb1:
+                    foto_prev_src = resolver_foto_empleado(foto_actual_ref, base_dir)
+                    if foto_prev_src:
+                        st.image(foto_prev_src, caption="Foto actual", width=72)
+                    ed_foto_file = st.file_uploader(
+                        "Actualizar Foto (JPG / PNG / WEBP)",
+                        type=["jpg", "jpeg", "png", "webp"],
+                        key=f"ed_foto_file_{pin_target}",
+                    )
+                with edb2:
+                    ed_cant_huellas = st.number_input(
+                        "🖐️ Huellas",
+                        min_value=0,
+                        max_value=20,
+                        value=int(h_actual),
+                        step=1,
+                        key=f"ed_cant_huellas_{pin_target}",
+                    )
+                with edb3:
+                    ed_cant_rostros = st.number_input(
+                        "😊 Rostros",
+                        min_value=0,
+                        max_value=10,
+                        value=int(r_actual),
+                        step=1,
+                        key=f"ed_cant_rostros_{pin_target}",
+                    )
+
                 st.divider()
                 asignaciones_editar = _render_asignacion_area_biometricos_localidad(
                     labels_suc=labels_suc,
@@ -813,6 +906,11 @@ def render():
 
                             nombre_nuevo_limpio = ee_nombres.strip().upper()
                             area_prin_edit = asignaciones_editar[0][1]
+                            foto_actualizada = guardar_foto_empleado_archivo(
+                                ed_foto_file,
+                                pin_nuevo_limpio,
+                                foto_actual=foto_actual_ref or None,
+                            )
 
                             upd_fields = [
                                 "pin=%s",
@@ -832,6 +930,10 @@ def render():
                                 area_prin_edit,
                                 ee_activo,
                             ]
+
+                            if "foto_url" in cols_emp and foto_actualizada:
+                                upd_fields.append("foto_url=%s")
+                                upd_params.append(foto_actualizada)
 
                             if col_cargo_emp:
                                 valor_cargo_ed = (
@@ -867,6 +969,12 @@ def render():
                                 tuple(upd_params),
                             )
 
+                            guardar_conteo_biometria_manual(
+                                cur=cur,
+                                pin_limpio=pin_nuevo_limpio,
+                                cant_huellas=int(ed_cant_huellas),
+                                cant_rostros=int(ed_cant_rostros),
+                            )
                             guardar_permisos_empleado(cur, pin_nuevo_limpio, asignaciones_editar)
                             conn.commit()
                             cur.close()
@@ -894,9 +1002,12 @@ def render():
                                 activo=bool(ee_activo),
                                 permisos_baja=permisos_revocados,
                             )
+                            res_tpl_upd = _repartir_plantillas_si_aplica(pin_nuevo_limpio, bool(ee_activo))
 
                             st.session_state.emp_editar_pin = pin_nuevo_limpio
-                            st.success(f"¡Colaborador y permisos actualizados correctamente!{res_sync_upd}")
+                            st.success(
+                                f"¡Colaborador y permisos actualizados correctamente!{res_sync_upd}{res_tpl_upd}"
+                            )
                             st.rerun()
 
                         except Exception as ex:
@@ -921,7 +1032,7 @@ def render():
                             eliminar_empleado_con_baja_adms(pin_target, emp_actual["nombres"])
                             st.session_state.emp_editar_pin = None
                             st.session_state.emp_modo_vista = "listado"
-                            st.success("¡Empleado eliminado y dado de baja en los relojes autorizados!")
+                            st.success("¡Empleado eliminado y dado de baja en los relojes!")
                             st.rerun()
-                        except Exception as ex:
-                            st.error(f"No se puede eliminar este empleado: {ex}")
+                        except Exception as ex_del:
+                            st.error(f"No se puede eliminar: {ex_del}")

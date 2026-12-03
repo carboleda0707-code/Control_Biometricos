@@ -259,6 +259,74 @@ def obtener_sn_zk(ip: str, port: int = 4370, timeout: int = 3) -> str:
         return "No disponible por SDK"
 
 
+def detectar_firmware_zk(ip: str, port: int = 4370, timeout: int = 3) -> str:
+    """Consulta el reloj ZKTeco por SDK y obtiene/deduce su etiqueta de firmware y capacidad."""
+    ip_limpia = str(ip or "").strip()
+    if not ip_limpia:
+        return ""
+    try:
+        from zk import ZK
+
+        zk = ZK(ip_limpia, port=int(port or 4370), timeout=timeout)
+        conn = zk.connect()
+        try:
+            partes: list[str] = []
+            for fn_name in ("get_firmware_version", "get_platform", "get_device_name"):
+                if hasattr(conn, fn_name):
+                    try:
+                        val = getattr(conn, fn_name)()
+                        if val:
+                            s_val = str(val).strip()
+                            if s_val and s_val not in partes:
+                                partes.append(s_val)
+                    except Exception:
+                        pass
+
+            tiene_rostro = False
+            if hasattr(conn, "get_templates"):
+                try:
+                    for tpl in conn.get_templates() or []:
+                        fid = int(getattr(tpl, "fid", getattr(tpl, "finger_id", 0)) or 0)
+                        t_raw = str(getattr(tpl, "type", getattr(tpl, "bio_type", "")) or "").upper()
+                        if "FACE" in t_raw or "ROSTRO" in t_raw or fid >= 10:
+                            tiene_rostro = True
+                            break
+                except Exception:
+                    pass
+
+            if not partes and not tiene_rostro:
+                return ""
+
+            etiqueta = " / ".join(partes).upper()
+            if tiene_rostro and "FACE" not in etiqueta and "ROSTRO" not in etiqueta:
+                etiqueta = f"{etiqueta} FACE".strip()
+            return etiqueta[:80]
+        finally:
+            conn.disconnect()
+    except Exception:
+        return ""
+
+
+def _resolver_firmware_automatico(
+    fw_ingresado: str | None,
+    tipo_conexion: str | None,
+    ip_address: str | None,
+    port: int = 4370,
+) -> str | None:
+    """Usa el firmware ingresado o lo recoge automáticamente del reloj PULL si está vacío."""
+    fw_limpio = str(fw_ingresado or "").strip().upper()
+    if fw_limpio:
+        return fw_limpio[:80]
+
+    tipo_u = str(tipo_conexion or "").strip().upper()
+    if tipo_u != "PUSH_ADMS" and str(ip_address or "").strip():
+        fw_auto = detectar_firmware_zk(str(ip_address).strip(), port=int(port or 4370), timeout=3)
+        if fw_auto:
+            return fw_auto
+
+    return None
+
+
 def _normalizar_pin_zk(pin_str: str) -> str:
     """Limpia espacios y quita ceros a la izquierda si es numérico."""
     clean = str(pin_str or "").strip()
@@ -417,7 +485,7 @@ def _render_escaner_red():
     """Renderiza el escáner de red local por segmento IP / VLAN y puertos."""
     _titulo_con_ayuda(
         "🔍 Escáner de Red Local para Biométricos ZKTeco",
-        "Indique el prefijo de red y los puertos a verificar para detectar IPs activas, puertos en escucha y el Número de Serie (SN).",
+        "Indique el prefijo de red y los puertos a verificar para detectar IPs activas, puertos en escucha, Número de Serie (SN) y firmware.",
         nivel="sub",
     )
 
@@ -482,14 +550,20 @@ def _render_escaner_red():
             hallazgos = []
 
             if ips_activas:
-                status_text.text(f"Consultando Número de Serie en {len(ips_activas)} equipo(s)...")
+                status_text.text(f"Consultando Número de Serie y firmware en {len(ips_activas)} equipo(s)...")
                 for ip_ok in ips_activas:
                     abiertos_ok = puertos_por_ip[ip_ok]
                     puerto_zk = 4370 if 4370 in abiertos_ok else abiertos_ok[0]
+                    es_zk_sdk = 4370 in abiertos_ok or len(abiertos_ok) == 1
                     sn_detectado = (
                         obtener_sn_zk(ip_ok, port=puerto_zk, timeout=3)
-                        if (4370 in abiertos_ok or len(abiertos_ok) == 1)
+                        if es_zk_sdk
                         else "Puerto HTTP/ADMS u otro"
+                    )
+                    fw_detectado = (
+                        detectar_firmware_zk(ip_ok, port=puerto_zk, timeout=3) or "No reportado"
+                        if es_zk_sdk
+                        else "—"
                     )
                     hallazgos.append({
                         "Dirección IP Activa": ip_ok,
@@ -497,6 +571,7 @@ def _render_escaner_red():
                         "Puerto 8081": "SÍ" if 8081 in abiertos_ok else "No",
                         "Puerto 4370": "SÍ" if 4370 in abiertos_ok else "No",
                         "Número de Serie (SN)": sn_detectado,
+                        "Firmware Detectado": fw_detectado,
                     })
 
             progress_bar.progress(1.0)
@@ -621,7 +696,8 @@ def _render_sincronizacion(df_haciendas: pd.DataFrame):
                         )
                     st.success(
                         f"Área **{area_sel_sync}**: {rep_a['dispositivos_ok']}/{rep_a['total_dispositivos']} reloj(es) OK · "
-                        f"{rep_a['marcaciones_nuevas']} marcación(es) nueva(s)."
+                        f"{rep_a['marcaciones_nuevas']} marcación(es) nueva(s) · "
+                        f"{rep_a.get('plantillas_guardadas', 0)} plantilla(s)."
                     )
                     if rep_a["detalle_dispositivos"]:
                         st.dataframe(pd.DataFrame(rep_a["detalle_dispositivos"]), use_container_width=True, hide_index=True)
@@ -640,9 +716,11 @@ def _render_sincronizacion(df_haciendas: pd.DataFrame):
                             accion="enviar",
                             incluir_plantillas=inc_tpl_area,
                         )
+                    total_tpl_env = sum(int(x.get("plantillas_enviadas", 0) or 0) for x in (rep_e.get("detalle") or []))
                     st.success(
                         f"Envío a **{area_sel_sync}**: {rep_e['dispositivos_ok']}/{rep_e['total_dispositivos']} reloj(es) OK · "
-                        f"{rep_e['empleados_autorizados']} colaborador(es) autorizado(s)."
+                        f"{rep_e['empleados_autorizados']} colaborador(es) autorizado(s) · "
+                        f"{total_tpl_env} plantilla(s)."
                     )
                     if rep_e["detalle"]:
                         st.dataframe(pd.DataFrame(rep_e["detalle"]), use_container_width=True, hide_index=True)
@@ -1390,7 +1468,7 @@ def render():
     elif st.session_state.disp_modo_vista == "crear":
         _titulo_con_ayuda(
             "Registrar Nuevo Dispositivo ZKTeco",
-            "Registra un reloj biométrico asignándole su hacienda empacadora, número de serie (SN), un área física previamente creada en BD, firmware y datos de red.",
+            "Registra un reloj biométrico asignándole su hacienda empacadora, número de serie (SN), un área física previamente creada en BD, firmware (automático si se deja vacío en PULL) y datos de red.",
             nivel="sub",
         )
 
@@ -1417,7 +1495,11 @@ def render():
                         d_sn = st.text_input("Número de Serie (SN) *")
                         d_nombre = st.text_input("Nombre / Alias Descriptivo del Reloj *")
                         d_rol = st.selectbox("Área Física de Control (Desde BD) *", areas_bd_crear)
-                        d_fw = st.text_input("Firmware / Modelo (Ej: HUELLA, FACE, AI)", placeholder="Opcional")
+                        d_fw = st.text_input(
+                            "Firmware / Modelo",
+                            value="",
+                            placeholder="Se detecta automáticamente si queda vacío",
+                        )
                     with col2:
                         d_tipo = st.selectbox("Tipo de Conexión *", tipos_bd)
                         d_ip = st.text_input("Dirección IP")
@@ -1428,8 +1510,10 @@ def render():
                         sn_limpio = d_sn.strip()
                         nom_limpio = d_nombre.strip()
                         area_limpia = _norm_area(d_rol)
-                        fw_limpio = str(d_fw or "").strip().upper() or None
                         tipo_limpio = str(d_tipo or "").strip()
+                        ip_limpia = d_ip.strip() if d_ip.strip() else None
+                        puerto_limpio = int(d_port)
+                        fw_limpio = _resolver_firmware_automatico(d_fw, tipo_limpio, ip_limpia, puerto_limpio)
 
                         if not sn_limpio or not nom_limpio or not area_limpia or not tipo_limpio:
                             st.error("SN, Nombre / Alias, Área Física y Tipo de Conexión son obligatorios.")
@@ -1455,19 +1539,20 @@ def render():
                                         area_limpia,
                                         fw_limpio,
                                         tipo_limpio,
-                                        d_ip.strip() if d_ip.strip() else None,
-                                        int(d_port),
+                                        ip_limpia,
+                                        puerto_limpio,
                                     ),
                                 )
                                 _obtener_estados_red_cache.clear()
-                                st.success(f"¡Dispositivo '{nom_limpio}' guardado/actualizado en el área '{area_limpia}' con éxito!")
+                                fw_msg = f" · Firmware: `{fw_limpio}`" if fw_limpio else ""
+                                st.success(f"¡Dispositivo '{nom_limpio}' guardado/actualizado en el área '{area_limpia}'{fw_msg}!")
                             except Exception as ex:
                                 st.error(f"Error al guardar dispositivo '{sn_limpio}': {ex}")
 
     else:
         _titulo_con_ayuda(
             "Modificar o Eliminar Dispositivo Existente",
-            "Actualiza la hacienda, área física, firmware, tipo de conexión, IP o puerto del biométrico, o elimínalo si no tiene marcaciones asociadas.",
+            "Actualiza la hacienda, área física, firmware (automático si se deja vacío en PULL), tipo de conexión, IP o puerto del biométrico, o elimínalo si no tiene marcaciones asociadas.",
             nivel="sub",
         )
 
@@ -1533,7 +1618,11 @@ def render():
                         ed_sn = st.text_input("Número de Serie (SN) *", value=disp_actual["sn"], disabled=True)
                         ed_nombre = st.text_input("Nombre / Alias Descriptivo del Reloj *", value=disp_actual["nombre"])
                         ed_rol = st.selectbox("Área Física de Control (Desde BD) *", areas_bd_edit, index=idx_rol)
-                        ed_fw = st.text_input("Firmware / Modelo", value=disp_actual["firmware"] or "")
+                        ed_fw = st.text_input(
+                            "Firmware / Modelo",
+                            value=disp_actual["firmware"] or "",
+                            placeholder="Se detecta automáticamente si queda vacío",
+                        )
                     with col2:
                         ed_tipo = st.selectbox("Tipo de Conexión *", tipos_bd, index=idx_tipo)
                         ed_ip = st.text_input("Dirección IP", value=disp_actual["ip_address"] or "")
@@ -1546,8 +1635,11 @@ def render():
 
                     if btn_d_upd:
                         area_ed_limpia = _norm_area(ed_rol)
-                        fw_ed_limpio = str(ed_fw or "").strip().upper() or None
                         tipo_ed_limpio = str(ed_tipo or "").strip()
+                        ip_ed_limpia = ed_ip.strip() if ed_ip.strip() else None
+                        puerto_ed_limpio = int(ed_port)
+                        fw_ed_limpio = _resolver_firmware_automatico(ed_fw, tipo_ed_limpio, ip_ed_limpia, puerto_ed_limpio)
+
                         if not ed_nombre.strip() or not area_ed_limpia or not tipo_ed_limpio:
                             st.error("Nombre / Alias, Área Física y Tipo de Conexión son obligatorios.")
                         else:
@@ -1564,8 +1656,8 @@ def render():
                                         area_ed_limpia,
                                         fw_ed_limpio,
                                         tipo_ed_limpio,
-                                        ed_ip.strip() if ed_ip.strip() else None,
-                                        int(ed_port),
+                                        ip_ed_limpia,
+                                        puerto_ed_limpio,
                                         disp_actual["sn"],
                                     ),
                                 )

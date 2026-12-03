@@ -13,7 +13,11 @@ import threading
 from typing import Any, List, Optional
 import urllib.request
 
-import anthropic
+try:
+    import anthropic  # type: ignore
+except ImportError:
+    anthropic = None
+
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -98,16 +102,43 @@ def _asegurar_tablas_adms(cur) -> None:
         CREATE TABLE IF NOT EXISTS biometria_empleados (
             id SERIAL PRIMARY KEY,
             pin_empleado VARCHAR(32) NOT NULL,
-            tipo VARCHAR(16) NOT NULL,
-            sn_dispositivo VARCHAR(64),
+            tipo VARCHAR(16) NOT NULL DEFAULT 'HUELLA',
+            tipo_biometria VARCHAR(16) NOT NULL DEFAULT 'HUELLA',
+            sn_dispositivo VARCHAR(64) NOT NULL DEFAULT '',
             clave_biometria VARCHAR(128) NOT NULL DEFAULT 'default',
+            plantilla_raw TEXT,
             creado_en TIMESTAMP NOT NULL DEFAULT NOW(),
             actualizado_en TIMESTAMP NOT NULL DEFAULT NOW()
         );
     """)
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS tipo VARCHAR(16) DEFAULT 'HUELLA';")
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS tipo_biometria VARCHAR(16) DEFAULT 'HUELLA';")
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS sn_dispositivo VARCHAR(64) DEFAULT '';")
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS clave_biometria VARCHAR(128) NOT NULL DEFAULT 'default';")
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS plantilla_raw TEXT;")
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS creado_en TIMESTAMP NOT NULL DEFAULT NOW();")
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS actualizado_en TIMESTAMP NOT NULL DEFAULT NOW();")
+
     cur.execute("""
-        CREATE UNIQUE INDEX IF NOT EXISTS uq_biometria_empleado_item
-        ON biometria_empleados (pin_empleado, tipo, COALESCE(sn_dispositivo, ''), clave_biometria);
+        UPDATE biometria_empleados
+        SET
+            tipo = COALESCE(NULLIF(TRIM(tipo), ''), NULLIF(TRIM(tipo_biometria), ''), 'HUELLA'),
+            tipo_biometria = COALESCE(NULLIF(TRIM(tipo_biometria), ''), NULLIF(TRIM(tipo), ''), 'HUELLA'),
+            sn_dispositivo = COALESCE(sn_dispositivo, ''),
+            clave_biometria = COALESCE(NULLIF(TRIM(clave_biometria), ''), 'default')
+        WHERE tipo IS NULL OR TRIM(tipo) = ''
+           OR tipo_biometria IS NULL OR TRIM(tipo_biometria) = ''
+           OR sn_dispositivo IS NULL
+           OR clave_biometria IS NULL OR TRIM(clave_biometria) = '';
+    """)
+
+    cur.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_biometria_empleado_item_v2
+        ON biometria_empleados (pin_empleado, tipo, sn_dispositivo, clave_biometria);
+    """)
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS idx_biometria_emp_pin_tipo
+        ON biometria_empleados (pin_empleado, tipo);
     """)
 
 
@@ -118,19 +149,70 @@ def _preparar_entorno_adms(cur, sn: str | None) -> str | None:
     return sn_clean
 
 
+def _construir_comando_biodata_adms(plantilla_raw: str, pin_destino: str) -> str | None:
+    """Adapta una línea BIODATA capturada del reloj para enviarla a otro reloj PUSH."""
+    raw = str(plantilla_raw or "").strip()
+    if not raw or "=" not in raw or "TMP=" not in raw.upper():
+        return None
+    if re.search(r"(?:^|[\s\t])PIN=", raw, re.IGNORECASE):
+        raw_pin = re.sub(
+            r"((?:^|[\s\t])PIN=)[^\t\r\n]+",
+            rf"\g<1>{pin_destino}",
+            raw,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    else:
+        raw_pin = f"PIN={pin_destino}\t{raw}"
+    return f"DATA UPDATE BIODATA {raw_pin}"
+
+
+def _encolar_query_biodata_si_falta(cur, sn: str | None, pin_norm: str) -> None:
+    """Encola DATA QUERY BIODATA PIN=<pin> si el reloj PUSH aún no tiene plantillas de ese PIN."""
+    sn_clean = _limpiar_sn(sn)
+    if not sn_clean or not pin_norm or pin_norm == "0":
+        return
+
+    cur.execute("""
+        SELECT COUNT(*)
+        FROM biometria_empleados
+        WHERE pin_empleado = %s
+          AND plantilla_raw IS NOT NULL
+          AND BTRIM(plantilla_raw) <> '';
+    """, (pin_norm,))
+    tiene_tpl = int((cur.fetchone() or [0])[0] or 0) > 0
+    if tiene_tpl:
+        return
+
+    cmd_query = f"DATA QUERY BIODATA PIN={pin_norm}"
+    cur.execute("""
+        SELECT 1
+        FROM comandos_adms
+        WHERE sn = %s
+          AND comando = %s
+          AND estado IN ('PENDIENTE', 'ENVIADO')
+        LIMIT 1;
+    """, (sn_clean, cmd_query))
+    if not cur.fetchone():
+        cur.execute(
+            "INSERT INTO comandos_adms (sn, comando, estado) VALUES (%s, %s, 'PENDIENTE');",
+            (sn_clean, cmd_query),
+        )
+
+
 def encolar_comando_usuario_adms(
     pin: str,
     nombres: str,
     permisos_hacienda_area: list[tuple[int, str]],
     activo: bool = True,
 ) -> int:
-    """Encola comandos ADMS para relojes PUSH_ADMS según (empacadora_id, area_autorizada)."""
+    """Encola USERINFO y plantillas BIODATA (huella/rostro) para relojes PUSH_ADMS según (empacadora_id, area_autorizada)."""
     pin_norm = _normalizar_pin(pin)
     if not pin_norm or pin_norm == "0":
         return 0
 
     nombre_zk = _limpiar_nombre_zk(nombres, pin_norm)
-    comando_zk = (
+    comando_userinfo = (
         f"DATA UPDATE USERINFO PIN={pin_norm}\tName={nombre_zk}\tPri=0\tPasswd=\tCard="
         if activo
         else f"DATA DEL USERINFO PIN={pin_norm}"
@@ -140,6 +222,18 @@ def encolar_comando_usuario_adms(
     try:
         with db_cursor(autocommit=True) as cur:
             _asegurar_tablas_adms(cur)
+            plantillas_bio: list[str] = []
+            if activo:
+                cur.execute("""
+                    SELECT DISTINCT plantilla_raw
+                    FROM biometria_empleados
+                    WHERE pin_empleado = %s
+                      AND plantilla_raw IS NOT NULL
+                      AND BTRIM(plantilla_raw) <> ''
+                    ORDER BY plantilla_raw ASC;
+                """, (pin_norm,))
+                plantillas_bio = [str(r[0]).strip() for r in cur.fetchall() if r and r[0]]
+
             for emp_id, area in permisos_hacienda_area or []:
                 area_clean = str(area or "").strip()
                 if emp_id is None or not area_clean:
@@ -154,11 +248,22 @@ def encolar_comando_usuario_adms(
                       AND TRIM(sn) <> '';
                 """, (int(emp_id), area_clean))
                 for (sn_dev,) in cur.fetchall():
+                    sn_clean = sn_dev.strip()
                     cur.execute(
                         "INSERT INTO comandos_adms (sn, comando, estado) VALUES (%s, %s, 'PENDIENTE');",
-                        (sn_dev.strip(), comando_zk),
+                        (sn_clean, comando_userinfo),
                     )
                     encolados += 1
+
+                    if activo:
+                        for raw_tpl in plantillas_bio:
+                            cmd_bio = _construir_comando_biodata_adms(raw_tpl, pin_norm)
+                            if cmd_bio:
+                                cur.execute(
+                                    "INSERT INTO comandos_adms (sn, comando, estado) VALUES (%s, %s, 'PENDIENTE');",
+                                    (sn_clean, cmd_bio),
+                                )
+                                encolados += 1
     except Exception as e:
         print(f"[ADMS QUEUE ERROR] PIN={pin_norm}: {e}")
 
@@ -185,13 +290,15 @@ def _extraer_usuario_adms(linea: str) -> tuple[str | None, str]:
 
 def _extraer_biometria_adms(linea: str, query_o_tabla: str) -> tuple[str | None, str, str]:
     """
-    Detecta si una línea o petición ADMS corresponde a huella o rostro.
+    Detecta si una línea o petición ADMS PUSH corresponde a huella o rostro.
     Devuelve (pin_raw, tipo ['HUELLA'|'ROSTRO'], clave_biometria) o (None, '', '').
     """
     texto_line = str(linea or "").strip()
-    ctx = f"{query_o_tabla} {texto_line}".upper()
+    if not texto_line:
+        return None, "", ""
 
-    if "ATTLOG" in ctx and "PIN=" not in texto_line.upper() and "\t" in texto_line:
+    ctx = f"{query_o_tabla} {texto_line}".upper()
+    if "ATTLOG" in ctx and "PIN=" not in texto_line.upper() and "FP" not in ctx and "FACE" not in ctx:
         return None, "", ""
 
     es_rostro = any(k in ctx for k in ("FACE", "ROSTRO", "USERPIC", "BIOPHOTO", "FACE_TMP", "TYPE=9"))
@@ -200,15 +307,27 @@ def _extraer_biometria_adms(linea: str, query_o_tabla: str) -> tuple[str | None,
     if not es_rostro and not es_huella:
         return None, "", ""
 
-    m_pin = re.search(r"(?:^|[\s\t;])PIN=([^\t\r\n;]+)", texto_line, re.IGNORECASE)
-    if not m_pin:
-        m_pin = re.search(r"(?:^|[\s\t;])USERID=([^\t\r\n;]+)", texto_line, re.IGNORECASE)
-    if not m_pin:
+    pin_raw = None
+    m_pin = re.search(r"(?:^|[\s\t;])(?:PIN|USERID)=([^\t\r\n;]+)", texto_line, re.IGNORECASE)
+    if m_pin:
+        pin_raw = m_pin.group(1).strip()
+    else:
+        partes = [p.strip() for p in re.split(r"[\t,;]+", texto_line) if p.strip()]
+        for cand in partes:
+            cand_limpio = re.sub(
+                r"^(?:FP|FACE|USERPIC|BIOPHOTO|BIODATA)\s*[:=]?\s*",
+                "",
+                cand,
+                flags=re.IGNORECASE,
+            ).strip()
+            if cand_limpio.isdigit():
+                pin_raw = cand_limpio
+                break
+
+    if not pin_raw:
         return None, "", ""
 
-    pin_raw = m_pin.group(1).strip()
     tipo_bio = "ROSTRO" if es_rostro else "HUELLA"
-
     clave_partes = []
     for campo in ("FID", "FINGERID", "NO", "INDEX", "TYPE", "SIZE", "VALID"):
         m_c = re.search(rf"(?:^|[\s\t;]){campo}=([^\t\r\n;]+)", texto_line, re.IGNORECASE)
@@ -226,7 +345,7 @@ def _guardar_empleado_desde_reloj(
     sn: str | None,
     mapa_pin_existente: dict[str, str],
 ) -> None:
-    """Inserta o actualiza el empleado en `empleados` y asigna permiso en `empleado_haciendas`."""
+    """Inserta o actualiza el empleado en `empleados`, asigna permiso y solicita biometría si falta."""
     pin_norm = _normalizar_pin(pin_raw)
     if not pin_norm or pin_norm == "0":
         return
@@ -259,6 +378,8 @@ def _guardar_empleado_desde_reloj(
             ON CONFLICT DO NOTHING;
         """, (pin_maestro, empacadora_id, area))
 
+    _encolar_query_biodata_si_falta(cur, sn, pin_maestro)
+
 
 def _guardar_biometria_desde_reloj(
     cur,
@@ -267,19 +388,30 @@ def _guardar_biometria_desde_reloj(
     clave_bio: str,
     sn: str | None,
     mapa_pin_existente: dict[str, str],
+    plantilla_raw: str = "",
 ) -> None:
-    """Registra o actualiza una plantilla de huella o rostro enviada por el reloj."""
+    """Registra o actualiza una plantilla de huella o rostro enviada por el reloj PUSH."""
     pin_norm = _normalizar_pin(pin_raw)
     if not pin_norm or pin_norm == "0":
         return
 
     pin_maestro = mapa_pin_existente.get(pin_norm, pin_norm)
+    sn_val = (sn or "").strip()
+    clave_val = (clave_bio or "default").strip()[:128] or "default"
+    raw_val = (plantilla_raw or "").strip() or None
+
     cur.execute("""
-        INSERT INTO biometria_empleados (pin_empleado, tipo, sn_dispositivo, clave_biometria)
-        VALUES (%s, %s, %s, %s)
-        ON CONFLICT (pin_empleado, tipo, COALESCE(sn_dispositivo, ''), clave_biometria)
-        DO UPDATE SET actualizado_en = NOW();
-    """, (pin_maestro, tipo_bio, sn, clave_bio))
+        INSERT INTO biometria_empleados (
+            pin_empleado, tipo, tipo_biometria, sn_dispositivo, clave_biometria, plantilla_raw, actualizado_en
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, NOW())
+        ON CONFLICT (pin_empleado, tipo, sn_dispositivo, clave_biometria)
+        DO UPDATE SET
+            tipo_biometria = EXCLUDED.tipo_biometria,
+            plantilla_raw = COALESCE(EXCLUDED.plantilla_raw, biometria_empleados.plantilla_raw),
+            actualizado_en = NOW();
+    """, (pin_maestro, tipo_bio, tipo_bio, sn_val, clave_val, raw_val))
+    print(f"[ADMS BIO GUARDADO] PIN={pin_maestro} tipo={tipo_bio} clave={clave_val} SN={sn_val}")
 
 
 def _confirmar_comandos_desde_texto(cur, sn: str | None, texto: str) -> None:
@@ -632,10 +764,15 @@ async def adms_receive_data(request: Request, SN: str = Query(...), table: str =
                         try:
                             cur.execute("SAVEPOINT sp_biometria_adms;")
                             _guardar_biometria_desde_reloj(
-                                cur, pin_bio, tipo_bio, clave_bio, sn_clean, mapa_pin_existente
+                                cur,
+                                pin_bio,
+                                tipo_bio,
+                                clave_bio,
+                                sn_clean,
+                                mapa_pin_existente,
+                                plantilla_raw=linea_limpia,
                             )
                             cur.execute("RELEASE SAVEPOINT sp_biometria_adms;")
-                            print(f"[ADMS BIO] {tipo_bio} PIN={pin_bio} desde SN={sn_clean}")
                         except Exception as e:
                             cur.execute("ROLLBACK TO SAVEPOINT sp_biometria_adms;")
                             print(f"[ADMS ERROR] Biometría PIN={pin_bio}: {e}")
@@ -1000,7 +1137,7 @@ def descargar_excel_comedor(empacadora_id: int, fecha: Optional[str] = None):
 
 
 # ==============================================================================
-# 5. CHAT IA RR.HH. CON TOOL USE SQL (Anthropic Claude)
+# 5. CHAT IA RR.HH. CON TOOL USE SQL (Anthropic Claude opcional)
 # ==============================================================================
 def ejecutar_consulta_sql_segura(query: str):
     query_limpia = query.strip().lower()
@@ -1045,9 +1182,18 @@ class ChatRequest(BaseModel):
 
 @app.post("/api/chat")
 def chat_rrhh(req: ChatRequest):
-    api_key = settings.ANTHROPIC_API_KEY
+    if anthropic is None:
+        raise HTTPException(
+            status_code=501,
+            detail="El SDK de Anthropic no está incluido en este compilado; utilice el asistente local con Ollama.",
+        )
+
+    api_key = (getattr(settings, "ANTHROPIC_API_KEY", "") or os.getenv("ANTHROPIC_API_KEY", "")).strip()
     if not api_key:
-        raise HTTPException(status_code=500, detail="Falta configurar ANTHROPIC_API_KEY en config.ini o entorno")
+        raise HTTPException(
+            status_code=503,
+            detail="ANTHROPIC_API_KEY no está configurada; este equipo opera sin Anthropic (use el asistente local con Ollama).",
+        )
 
     fecha_consulta = req.fecha or date.today().isoformat()
     empresa_actual = _resolver_nombre_empresa()
@@ -1108,6 +1254,12 @@ def chat_rrhh(req: ChatRequest):
     return {"respuesta": texto_final}
 
 
+def _resolver_base_dir_app() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(settings.BASE_DIR).resolve()
+
+
 def _resolver_static_dir() -> str:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         bundle_static = os.path.join(sys._MEIPASS, "static")
@@ -1123,6 +1275,19 @@ def _resolver_static_dir() -> str:
 
 STATIC_DIR = _resolver_static_dir()
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.get("/diseno.css")
+def servir_diseno_css():
+    base = _resolver_base_dir_app()
+    for candidato in (
+        Path(STATIC_DIR) / "diseno.css",
+        base / "diseno.css",
+        Path(os.getcwd()) / "static" / "diseno.css",
+    ):
+        if candidato.exists():
+            return FileResponse(str(candidato), media_type="text/css")
+    raise HTTPException(status_code=404, detail="diseno.css no encontrado")
 
 
 @app.get("/")

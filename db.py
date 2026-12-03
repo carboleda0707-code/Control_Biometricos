@@ -110,7 +110,6 @@ def _crear_funciones_equivalencia_pin(cur) -> None:
                 RETURN NULL;
             END IF;
 
-            -- 1. Coincidencia exacta o sin ceros a la izquierda
             SELECT e.pin INTO v_match
             FROM empleados e
             WHERE BTRIM(e.pin) = v_raw
@@ -121,7 +120,6 @@ def _crear_funciones_equivalencia_pin(cur) -> None:
                 RETURN v_match;
             END IF;
 
-            -- 2. Coincidencia por 9 primeros dígitos (relojes antiguos que recortan a 9 chars)
             IF v_9_primeros <> '' THEN
                 SELECT COUNT(DISTINCT e.pin), MIN(e.pin)
                 INTO v_cnt, v_match
@@ -133,7 +131,6 @@ def _crear_funciones_equivalencia_pin(cur) -> None:
                 END IF;
             END IF;
 
-            -- 3. Coincidencia por 9 últimos dígitos (registro con base en últimos 9 dígitos / prefijo 0 o 1)
             IF v_9_ultimos <> '' THEN
                 SELECT COUNT(DISTINCT e.pin), MIN(e.pin)
                 INTO v_cnt, v_match
@@ -145,7 +142,6 @@ def _crear_funciones_equivalencia_pin(cur) -> None:
                 END IF;
             END IF;
 
-            -- 4. Coincidencia por 9 dígitos finales (validación explícita adicional sobre raíz final)
             IF v_9_finales <> '' THEN
                 SELECT COUNT(DISTINCT e.pin), MIN(e.pin)
                 INTO v_cnt, v_match
@@ -282,17 +278,62 @@ def _crear_tablas_rrhh(cur) -> None:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_rrhh_asig_dep ON rrhh_asignaciones (departamento_id, activo);")
 
 
+def _crear_tablas_biometria(cur) -> None:
+    """Crea y migra la estructura de foto y plantillas biométricas (huellas y rostro) por empleado."""
+    cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS foto_url TEXT;")
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS biometria_empleados (
+            id SERIAL PRIMARY KEY,
+            pin_empleado VARCHAR(30) NOT NULL REFERENCES empleados(pin) ON DELETE CASCADE,
+            tipo_biometria VARCHAR(20) NOT NULL DEFAULT 'HUELLA',
+            indice_slot INT DEFAULT 0,
+            plantilla_ref TEXT,
+            plantilla_raw TEXT,
+            origen VARCHAR(30) DEFAULT 'BIOMETRICO',
+            actualizado_en TIMESTAMP NOT NULL DEFAULT NOW(),
+            CONSTRAINT uq_biometria_pin_tipo_slot UNIQUE (pin_empleado, tipo_biometria, indice_slot)
+        );
+    """)
+
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS tipo_biometria VARCHAR(20) DEFAULT 'HUELLA';")
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS indice_slot INT DEFAULT 0;")
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS plantilla_ref TEXT;")
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS plantilla_raw TEXT;")
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS origen VARCHAR(30) DEFAULT 'BIOMETRICO';")
+    cur.execute("ALTER TABLE biometria_empleados ADD COLUMN IF NOT EXISTS actualizado_en TIMESTAMP NOT NULL DEFAULT NOW();")
+
+    cur.execute("""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1
+                FROM pg_constraint
+                WHERE conname = 'chk_biometria_tipo_valido'
+                  AND conrelid = 'biometria_empleados'::regclass
+            ) THEN
+                ALTER TABLE biometria_empleados
+                ADD CONSTRAINT chk_biometria_tipo_valido
+                CHECK (tipo_biometria IN ('HUELLA', 'ROSTRO'));
+            END IF;
+        END
+        $$;
+    """)
+
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS idx_biometria_emp_pin
+        ON biometria_empleados (pin_empleado, tipo_biometria);
+    """)
+
+
 def init_db():
-    # 1. Asegurar que la base de datos exista
     crear_base_datos_si_no_existe()
 
-    # 2. Conectar y crear/migrar tablas, índices y vistas usando pg8000
     conn = get_conn()
     conn.autocommit = False
     cur = conn.cursor()
 
     try:
-        # Tabla de Compañías (Razón Social matriz)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS companias (
                 id SERIAL PRIMARY KEY,
@@ -305,7 +346,6 @@ def init_db():
             );
         """)
 
-        # Tabla de Empacadoras / Haciendas (Relación 1 a N con Compañías)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS empacadoras (
                 id SERIAL PRIMARY KEY,
@@ -319,13 +359,11 @@ def init_db():
             );
         """)
 
-        # Migración segura de columnas nuevas si la tabla empacadoras ya existía previamente
         cur.execute("ALTER TABLE empacadoras ADD COLUMN IF NOT EXISTS compania_id INT REFERENCES companias(id) ON DELETE RESTRICT;")
         cur.execute("ALTER TABLE empacadoras ADD COLUMN IF NOT EXISTS ubicacion VARCHAR(200);")
         cur.execute("ALTER TABLE empacadoras ADD COLUMN IF NOT EXISTS correo VARCHAR(120);")
         cur.execute("ALTER TABLE empacadoras ADD COLUMN IF NOT EXISTS encargado VARCHAR(120);")
 
-        # Tabla de Departamentos / Áreas (Relación 1 a N con Empacadoras)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS departamentos (
                 id SERIAL PRIMARY KEY,
@@ -337,7 +375,6 @@ def init_db():
             );
         """)
 
-        # Tabla de Cargos (Relación opcional con Empacadoras y Departamentos)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS cargos (
                 id SERIAL PRIMARY KEY,
@@ -354,7 +391,6 @@ def init_db():
         cur.execute("ALTER TABLE cargos ADD COLUMN IF NOT EXISTS descripcion VARCHAR(255) DEFAULT '';")
         cur.execute("ALTER TABLE cargos ADD COLUMN IF NOT EXISTS activo BOOLEAN DEFAULT TRUE;")
 
-        # Tabla de Dispositivos (Soporta Push ADMS y Pull Standalone con áreas dinámicas y firmware registrado)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS dispositivos (
                 sn VARCHAR(50) PRIMARY KEY,
@@ -369,13 +405,11 @@ def init_db():
             );
         """)
 
-        # Migración segura: eliminar vista dependiente antes de alterar rol y agregar firmware
         cur.execute("DROP VIEW IF EXISTS v_marcaciones_detalle;")
         cur.execute("ALTER TABLE dispositivos DROP CONSTRAINT IF EXISTS dispositivos_rol_check;")
         cur.execute("ALTER TABLE dispositivos ALTER COLUMN rol TYPE VARCHAR(120);")
         cur.execute("ALTER TABLE dispositivos ADD COLUMN IF NOT EXISTS firmware VARCHAR(80);")
 
-        # Tabla de Empleados (100% compatible con estructura nativa ZKTeco)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS empleados (
                 pin VARCHAR(30) PRIMARY KEY,
@@ -386,6 +420,7 @@ def init_db():
                 cargo_id INT REFERENCES cargos(id) ON DELETE SET NULL,
                 fecha_contratacion DATE,
                 area VARCHAR(100),
+                foto_url TEXT,
                 privilege INT DEFAULT 0,
                 password VARCHAR(30) DEFAULT '',
                 card_number VARCHAR(30) DEFAULT '',
@@ -393,16 +428,15 @@ def init_db():
             );
         """)
 
-        # Migración segura en empleados para compatibilidad nativa ZKTeco y campos organizacionales
         cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS departamento_id INT REFERENCES departamentos(id) ON DELETE SET NULL;")
         cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS cargo_id INT REFERENCES cargos(id) ON DELETE SET NULL;")
         cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS fecha_contratacion DATE;")
+        cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS foto_url TEXT;")
         cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS privilege INT DEFAULT 0;")
         cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS password VARCHAR(30) DEFAULT '';")
         cur.execute("ALTER TABLE empleados ADD COLUMN IF NOT EXISTS card_number VARCHAR(30) DEFAULT '';")
         cur.execute("ALTER TABLE empleados ALTER COLUMN area DROP DEFAULT;")
 
-        # Tabla intermedia avanzada para permitir múltiples haciendas Y áreas específicas por empleado
         cur.execute("""
             CREATE TABLE IF NOT EXISTS empleado_haciendas (
                 pin_empleado VARCHAR(30) NOT NULL REFERENCES empleados(pin) ON DELETE CASCADE,
@@ -412,10 +446,8 @@ def init_db():
             );
         """)
 
-        # Migración segura por si la tabla empleado_haciendas ya existía con llave primaria antigua
         cur.execute("ALTER TABLE empleado_haciendas ADD COLUMN IF NOT EXISTS area_autorizada VARCHAR(100) DEFAULT 'GENERAL';")
 
-        # Tabla de Marcaciones (Con restricción única anti-duplicados)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS marcaciones (
                 id BIGSERIAL PRIMARY KEY,
@@ -428,65 +460,24 @@ def init_db():
             );
         """)
 
-        # Índices para acelerar búsquedas por fecha, empleado, biométrico, rol y hacienda
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_marcaciones_fecha ON marcaciones (fecha_hora);
-        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_marcaciones_fecha ON marcaciones (fecha_hora);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_marcaciones_pin_fecha ON marcaciones (pin_empleado, fecha_hora);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_marcaciones_sn ON marcaciones (sn_dispositivo);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_marcaciones_sn_fecha ON marcaciones (sn_dispositivo, fecha_hora);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_dispositivos_rol ON dispositivos (rol);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_dispositivos_empacadora ON dispositivos (empacadora_id);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_empleados_empacadora ON empleados (empacadora_id);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_empleados_departamento ON empleados (departamento_id);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_empleados_cargo ON empleados (cargo_id);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_cargos_empacadora ON cargos (empacadora_id);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_cargos_departamento ON cargos (departamento_id);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_empleado_haciendas_empacadora ON empleado_haciendas (empacadora_id);")
 
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_marcaciones_pin_fecha ON marcaciones (pin_empleado, fecha_hora);
-        """)
-
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_marcaciones_sn ON marcaciones (sn_dispositivo);
-        """)
-
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_marcaciones_sn_fecha ON marcaciones (sn_dispositivo, fecha_hora);
-        """)
-
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_dispositivos_rol ON dispositivos (rol);
-        """)
-
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_dispositivos_empacadora ON dispositivos (empacadora_id);
-        """)
-
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_empleados_empacadora ON empleados (empacadora_id);
-        """)
-
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_empleados_departamento ON empleados (departamento_id);
-        """)
-
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_empleados_cargo ON empleados (cargo_id);
-        """)
-
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_cargos_empacadora ON cargos (empacadora_id);
-        """)
-
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_cargos_departamento ON cargos (departamento_id);
-        """)
-
-        cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_empleado_haciendas_empacadora ON empleado_haciendas (empacadora_id);
-        """)
-
-        # Tablas del módulo de RR. HH. (reglas, horarios, turnos y asignaciones)
+        _crear_tablas_biometria(cur)
         _crear_tablas_rrhh(cur)
-
-        # Funciones de equivalencia de PIN/cédula sin duplicar ni cruzar candidatos ambiguos
         _crear_funciones_equivalencia_pin(cur)
 
-        # Vista de marcaciones enriquecidas (asistencia, comedor, dispositivo, hacienda y compañía)
-        cur.execute("""
-            DROP VIEW IF EXISTS v_marcaciones_detalle;
-        """)
+        cur.execute("DROP VIEW IF EXISTS v_marcaciones_detalle;")
         cur.execute("""
             CREATE VIEW v_marcaciones_detalle AS
             SELECT
@@ -525,10 +516,7 @@ def init_db():
                 ON emp.compania_id = comp.id;
         """)
 
-        # Vista de personal con haciendas y áreas autorizadas
-        cur.execute("""
-            DROP VIEW IF EXISTS v_empleados_autorizaciones;
-        """)
+        cur.execute("DROP VIEW IF EXISTS v_empleados_autorizaciones;")
         cur.execute("""
             CREATE VIEW v_empleados_autorizaciones AS
             SELECT
@@ -580,20 +568,19 @@ def init_db():
                 e.fecha_contratacion;
         """)
 
-        # Otorgar acceso de lectura a las vistas y tablas de RR. HH. si el rol rrhhconsulta_ia existe
         cur.execute("""
             DO $$
             BEGIN
                 IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rrhhconsulta_ia') THEN
                     GRANT SELECT ON v_marcaciones_detalle, v_empleados_autorizaciones TO rrhhconsulta_ia;
-                    GRANT SELECT ON rrhh_reglas_jornada, rrhh_horarios, rrhh_turnos, rrhh_turno_horarios, rrhh_asignaciones TO rrhhconsulta_ia;
+                    GRANT SELECT ON biometria_empleados, rrhh_reglas_jornada, rrhh_horarios, rrhh_turnos, rrhh_turno_horarios, rrhh_asignaciones TO rrhhconsulta_ia;
                 END IF;
             END
             $$;
         """)
 
         conn.commit()
-        print("[DB] Estructura, índices, RR.HH., equivalencia de PIN y vistas inicializados correctamente.")
+        print("[DB] Estructura, índices, biometría, RR.HH., equivalencia de PIN y vistas inicializados correctamente.")
     except Exception:
         conn.rollback()
         raise

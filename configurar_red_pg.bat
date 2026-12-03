@@ -48,11 +48,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$regla = \"host    %DB_NAME%    all             %VLAN_CIDR%           %AUTH_METHOD%\"; " ^
   "if ($hc -notmatch [regex]::Escape('%VLAN_CIDR%')) { $hc += \"`r`n# Acceso VLAN RRHH`r`n$regla`r`n\"; Set-Content -Path $h -Value $hc -Encoding UTF8 }"
 
-echo [4/4] Reiniciando servicio %PG_SERVICE% y verificando puerto 5432...
-netsh advfirewall firewall show rule name="BioControl PostgreSQL 5432" >nul 2>&1
-if errorlevel 1 (
-    netsh advfirewall firewall add rule name="BioControl PostgreSQL 5432" dir=in action=allow protocol=TCP localport=5432 profile=private,domain,public >nul 2>&1
-)
+echo [4/4] Configurando Firewall (TCP 5432 private,domain) y reiniciando %PG_SERVICE%...
+netsh advfirewall firewall delete rule name="BioControl PostgreSQL 5432" >nul 2>&1
+netsh advfirewall firewall add rule name="BioControl PostgreSQL 5432" dir=in action=allow protocol=TCP localport=5432 profile=private,domain >nul 2>&1
 
 Restart-Service -Name "%PG_SERVICE%" -Force
 timeout /t 3 /nobreak >nul

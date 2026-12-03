@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import configparser
@@ -171,7 +172,6 @@ def resolver_columna_cargo_empleados(cols_emp: set[str]) -> str | None:
 
 
 def resolver_columna_fecha_empleados(cols_emp: set[str]) -> str | None:
-    """Devuelve la columna de fecha de contratación si existe."""
     for cand in ("fecha_contratacion", "fecha_contrato"):
         if cand in cols_emp:
             return cand
@@ -179,7 +179,6 @@ def resolver_columna_fecha_empleados(cols_emp: set[str]) -> str | None:
 
 
 def resolver_columna_fecha_ingreso_empleados(cols_emp: set[str]) -> str | None:
-    """Devuelve la columna de fecha de ingreso si existe."""
     for cand in ("fecha_ingreso", "fecha_alta", "fecha_inicio"):
         if cand in cols_emp:
             return cand
@@ -188,7 +187,6 @@ def resolver_columna_fecha_ingreso_empleados(cols_emp: set[str]) -> str | None:
 
 @st.cache_data(ttl=30, show_spinner=False)
 def cargar_cargos_bd() -> pd.DataFrame:
-    """Lee los cargos desde la tabla cargos en PostgreSQL sin valores quemados."""
     cols_cg = obtener_columnas_tabla("cargos")
     if not cols_cg:
         return pd.DataFrame(columns=["id", "nombre"])
@@ -250,7 +248,6 @@ def _digitos_finales_9(pin_str: str) -> str:
 
 
 def _claves_equivalencia_pin(pin_str: str) -> dict[str, str]:
-    """Devuelve claves ordenadas por criterio sin asumir datos faltantes."""
     claves: dict[str, str] = {}
     raw = limpiar_pin_raw(pin_str)
     if not raw:
@@ -503,6 +500,37 @@ def _uid_desde_pin(pin_str: str, usados: set | None = None) -> int:
     return uid_candidato
 
 
+def _obtener_plantillas_pin_para_reloj(pin_limpio: str) -> list[tuple[str, int, str]]:
+    """Obtiene plantillas válidas (tipo_biometria, slot, b64) del empleado desde PostgreSQL."""
+    try:
+        from sync_biometricos import obtener_plantillas_empleado_bd
+
+        conn = get_conn()
+        cur = conn.cursor()
+        try:
+            items = obtener_plantillas_empleado_bd(cur, pin_limpio)
+            return [
+                (str(x["tipo_biometria"]).upper(), int(x["indice_slot"]), str(x["plantilla_b64"]))
+                for x in items
+                if x.get("plantilla_b64")
+            ]
+        finally:
+            cur.close()
+            conn.close()
+    except Exception:
+        return []
+
+
+def _firmware_permite_tipo(firmware_str: str, tipo_bio: str) -> bool:
+    fw = str(firmware_str or "").strip().upper()
+    t = str(tipo_bio or "HUELLA").strip().upper()
+    permite_rostro = any(k in fw for k in ("FACE", "ROSTRO", "AI", "PRO", "SPEED", "FACIAL"))
+    permite_huella = "SOLO_ROSTRO" not in fw and "FACE_ONLY" not in fw
+    if t == "ROSTRO":
+        return permite_rostro
+    return permite_huella
+
+
 def _sync_un_reloj_pull(
     ip_dev: str,
     port_dev: int,
@@ -510,10 +538,13 @@ def _sync_un_reloj_pull(
     pin_limpio: str,
     nombre_zk: str,
     activo: bool,
-) -> tuple[bool, str]:
+    plantillas_emp: list[tuple[str, int, str]] | None = None,
+    firmware_dev: str = "",
+) -> tuple[bool, str, int]:
     from zk import ZK
 
     pin_zk = normalizar_pin_zk(pin_limpio)
+    tpls_enviadas = 0
     try:
         zk = ZK(ip_dev, port=port_dev, timeout=4)
         conn_zk = zk.connect()
@@ -544,7 +575,7 @@ def _sync_un_reloj_pull(
                         conn_zk.delete_user(uid=uid_existente)
                     except Exception:
                         conn_zk.delete_user(user_id=pin_match_zk or pin_zk)
-                return True, ""
+                return True, "", 0
 
             uid_asignado = uid_existente if uid_existente is not None else _uid_desde_pin(pin_zk, uids_en_uso)
             conn_zk.set_user(
@@ -555,11 +586,23 @@ def _sync_un_reloj_pull(
                 card=0,
                 user_id=pin_zk,
             )
-            return True, ""
+
+            if plantillas_emp and hasattr(conn_zk, "set_template"):
+                for tipo_bio, idx_slot, b64_str in plantillas_emp:
+                    if not _firmware_permite_tipo(firmware_dev, tipo_bio):
+                        continue
+                    try:
+                        raw_bytes = base64.b64decode(b64_str.encode("ascii"))
+                        conn_zk.set_template(uid=uid_asignado, fid=int(idx_slot), template=raw_bytes)
+                        tpls_enviadas += 1
+                    except Exception as ex_t:
+                        return False, f"{nom_dev} ({ip_dev}:{port_dev}) plantilla {tipo_bio}: {ex_t}", tpls_enviadas
+
+            return True, "", tpls_enviadas
         finally:
             conn_zk.disconnect()
     except Exception as ex_zk:
-        return False, f"{nom_dev} ({ip_dev}:{port_dev}): {ex_zk}"
+        return False, f"{nom_dev} ({ip_dev}:{port_dev}): {ex_zk}", tpls_enviadas
 
 
 def sincronizar_usuario_relojes_pull(
@@ -567,9 +610,10 @@ def sincronizar_usuario_relojes_pull(
     nombre_limpio: str,
     asignaciones: list[tuple[int, str]],
     activo: bool,
-) -> tuple[int, list[str]]:
+    incluir_plantillas: bool = True,
+) -> tuple[int, list[str], int]:
     if not asignaciones:
-        return 0, []
+        return 0, [], 0
 
     conds = []
     params = []
@@ -579,10 +623,11 @@ def sincronizar_usuario_relojes_pull(
 
     df_pull = run_query(
         f"""
-        SELECT DISTINCT sn, nombre, ip_address, port
+        SELECT DISTINCT sn, nombre, ip_address, port, COALESCE(UPPER(TRIM(firmware)), '') AS firmware
         FROM dispositivos
         WHERE ip_address IS NOT NULL
           AND TRIM(ip_address) <> ''
+          AND COALESCE(UPPER(TRIM(tipo_conexion)), 'PULL_SDK') <> 'PUSH_ADMS'
           AND ({' OR '.join(conds)});
         """,
         tuple(params),
@@ -590,9 +635,12 @@ def sincronizar_usuario_relojes_pull(
     )
 
     if df_pull.empty:
-        return 0, []
+        return 0, [], 0
+
+    plantillas_emp = _obtener_plantillas_pin_para_reloj(pin_limpio) if (activo and incluir_plantillas) else []
 
     ok_count = 0
+    total_tpls_env = 0
     errores = []
     nombre_zk = nombre_limpio[:24]
 
@@ -601,23 +649,35 @@ def sincronizar_usuario_relojes_pull(
             str(r_dev["ip_address"]).strip(),
             int(r_dev["port"] or 4370),
             str(r_dev["nombre"] or str(r_dev["ip_address"]).strip()),
+            str(r_dev["firmware"] or ""),
         )
         for _, r_dev in df_pull.iterrows()
     ]
 
     with ThreadPoolExecutor(max_workers=min(8, len(tareas))) as pool:
         futs = [
-            pool.submit(_sync_un_reloj_pull, ip_d, pt_d, nom_d, pin_limpio, nombre_zk, activo)
-            for ip_d, pt_d, nom_d in tareas
+            pool.submit(
+                _sync_un_reloj_pull,
+                ip_d,
+                pt_d,
+                nom_d,
+                pin_limpio,
+                nombre_zk,
+                activo,
+                plantillas_emp,
+                fw_d,
+            )
+            for ip_d, pt_d, nom_d, fw_d in tareas
         ]
         for fut in as_completed(futs):
-            ok_flag, err_msg = fut.result()
+            ok_flag, err_msg, tpls_cnt = fut.result()
+            total_tpls_env += int(tpls_cnt or 0)
             if ok_flag:
                 ok_count += 1
             elif err_msg:
                 errores.append(err_msg)
 
-    return ok_count, errores
+    return ok_count, errores, total_tpls_env
 
 
 def obtener_conteo_biometria(
@@ -633,10 +693,37 @@ def obtener_conteo_biometria(
     )
     tablas = _obtener_tablas_publicas()
 
+    if "biometria_empleados" in tablas:
+        try:
+            df_bio = run_query(
+                """
+                SELECT pin_empleado::text AS pin_ref,
+                       UPPER(TRIM(COALESCE(tipo_biometria, ''))) AS tipo_bio,
+                       COUNT(*)::int AS cnt
+                FROM biometria_empleados
+                WHERE pin_empleado IS NOT NULL AND TRIM(pin_empleado::text) <> ''
+                GROUP BY pin_empleado, UPPER(TRIM(COALESCE(tipo_biometria, '')));
+                """,
+                fetch=True,
+            )
+            for _, rb in df_bio.iterrows():
+                p_ref = str(rb["pin_ref"]).strip()
+                p_match, _ = resolver_pin_unico_en_candidatos(p_ref, pool_pins)
+                t_val = str(rb["tipo_bio"] or "")
+                cnt_v = int(rb["cnt"] or 0)
+                if p_match and p_match in conteos:
+                    if t_val == "ROSTRO":
+                        conteos[p_match][1] += cnt_v
+                    elif t_val == "HUELLA":
+                        conteos[p_match][0] += cnt_v
+        except Exception:
+            pass
+
     candidatas_tablas = [
         t
         for t in sorted(tablas)
-        if any(k in t for k in ("huella", "biometr", "template", "rostro", "face", "bio"))
+        if t != "biometria_empleados"
+        and any(k in t for k in ("huella", "biometr", "template", "rostro", "face", "bio"))
     ]
 
     for tabla in candidatas_tablas:
@@ -650,7 +737,7 @@ def obtener_conteo_biometria(
                 continue
 
             col_tipo = next(
-                (c for c in ("tipo", "bio_type", "template_type", "tipo_biometria", "categoria") if c in cols),
+                (c for c in ("tipo", "tipo_biometria", "bio_type", "template_type", "categoria") if c in cols),
                 None,
             )
             col_huellas = next(
@@ -842,7 +929,7 @@ def notificar_sincronizacion_biometricos(
             permisos_hacienda_area=asignaciones,
             activo=False,
         )
-        pull_baja, pull_errs_baja = sincronizar_usuario_relojes_pull(
+        pull_baja, pull_errs_baja, _ = sincronizar_usuario_relojes_pull(
             pin_limpio=pin_limpio,
             nombre_limpio=nombre_limpio,
             asignaciones=asignaciones,
@@ -863,15 +950,85 @@ def notificar_sincronizacion_biometricos(
     if cmds_adms > 0:
         partes.append(f"{cmds_adms} comando(s) PUSH encolado(s)")
 
-    pull_ok, pull_errs = sincronizar_usuario_relojes_pull(
+    pull_ok, pull_errs, tpls_env = sincronizar_usuario_relojes_pull(
         pin_limpio=pin_limpio,
         nombre_limpio=nombre_limpio,
         asignaciones=asignaciones,
         activo=bool(activo),
+        incluir_plantillas=True,
     )
     if pull_ok > 0:
         partes.append(f"{pull_ok} biométrico(s) PULL sincronizado(s)")
+    if tpls_env > 0:
+        partes.append(f"{tpls_env} plantilla(s) enviada(s)")
     if pull_errs:
         partes.append(f"avisos PULL: {' | '.join(pull_errs)}")
 
     return (" (" + ", ".join(partes) + ")") if partes else ""
+
+
+def guardar_foto_empleado_archivo(
+    archivo_subido,
+    pin_limpio: str,
+    foto_actual: str | None = None,
+) -> str | None:
+    """Guarda un archivo subido (UploadedFile) y devuelve la ruta relativa para foto_url."""
+    if archivo_subido is None:
+        return foto_actual
+
+    base_dir = Path(str(leer_cfg_emp("BASE_DIR", "") or _RAIZ_PROYECTO))
+    carpeta_fotos = base_dir / "uploads" / "fotos_empleados"
+    carpeta_fotos.mkdir(parents=True, exist_ok=True)
+
+    nombre_orig = Path(getattr(archivo_subido, "name", "foto.jpg")).name
+    ext = Path(nombre_orig).suffix.lower()
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+        ext = ".jpg"
+
+    pin_seguro = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(pin_limpio or "emp"))
+    nombre_archivo = f"emp_{pin_seguro}{ext}"
+    ruta_destino = carpeta_fotos / nombre_archivo
+
+    contenido = archivo_subido.getvalue()
+    ruta_destino.write_bytes(contenido)
+
+    try:
+        return str(ruta_destino.relative_to(base_dir)).replace("\\", "/")
+    except Exception:
+        return str(ruta_destino)
+
+
+def guardar_conteo_biometria_manual(
+    cur,
+    pin_limpio: str,
+    cant_huellas: int,
+    cant_rostros: int,
+) -> None:
+    """Sincroniza los registros manuales de HUELLA y ROSTRO en biometria_empleados."""
+    h_objetivo = max(0, int(cant_huellas or 0))
+    r_objetivo = max(0, int(cant_rostros or 0))
+
+    for tipo_bio, objetivo in (("HUELLA", h_objetivo), ("ROSTRO", r_objetivo)):
+        cur.execute(
+            """
+            DELETE FROM biometria_empleados
+            WHERE pin_empleado = %s
+              AND tipo_biometria = %s
+              AND indice_slot >= %s;
+            """,
+            (pin_limpio, tipo_bio, objetivo),
+        )
+        for slot_idx in range(objetivo):
+            cur.execute(
+                """
+                INSERT INTO biometria_empleados (
+                    pin_empleado, tipo_biometria, indice_slot, plantilla_ref, origen, actualizado_en
+                )
+                VALUES (%s, %s, %s, %s, 'MANUAL', NOW())
+                ON CONFLICT (pin_empleado, tipo_biometria, indice_slot)
+                DO UPDATE SET
+                    origen = 'MANUAL',
+                    actualizado_en = NOW();
+                """,
+                (pin_limpio, tipo_bio, slot_idx, f"MANUAL_{tipo_bio}_{slot_idx + 1}"),
+            )
