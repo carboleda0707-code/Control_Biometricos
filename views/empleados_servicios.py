@@ -273,6 +273,21 @@ def _claves_equivalencia_pin(pin_str: str) -> dict[str, str]:
     return claves
 
 
+def _variantes_pin_sql(pin_str: str) -> list[str]:
+    raw = limpiar_pin_raw(pin_str)
+    if not raw:
+        return []
+    variantes = {raw}
+    sin_ceros = _sin_ceros_izq(raw)
+    if sin_ceros:
+        variantes.add(sin_ceros)
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if len(digits) >= 9:
+        variantes.add(digits[:9])
+        variantes.add(digits[-9:])
+    return [v for v in variantes if v]
+
+
 def resolver_pin_unico_en_candidatos(
     pin_buscado: str,
     candidatos: list[str],
@@ -323,8 +338,19 @@ def buscar_empleado_equivalente_bd(
     pin_buscado: str,
     excluir_pin: str | None = None,
 ) -> tuple[str | None, str]:
+    variantes = _variantes_pin_sql(pin_buscado)
+    if not variantes:
+        return None, ""
+    ph = ", ".join(["%s"] * len(variantes))
     df_pins = run_query(
-        "SELECT pin FROM empleados WHERE pin IS NOT NULL AND TRIM(pin) <> '';",
+        f"""
+        SELECT pin
+        FROM empleados
+        WHERE pin IS NOT NULL
+          AND TRIM(pin) <> ''
+          AND TRIM(pin) IN ({ph});
+        """,
+        tuple(variantes),
         fetch=True,
     )
     if df_pins.empty:
@@ -333,9 +359,10 @@ def buscar_empleado_equivalente_bd(
     return resolver_pin_unico_en_candidatos(pin_buscado, candidatos, excluir_pin=excluir_pin)
 
 
-def _consultar_marcaciones_empleado(pin_str: str) -> tuple[int, dict[str, int]]:
-    pin_limpio = limpiar_pin_raw(pin_str)
-    if not pin_limpio:
+@st.cache_data(ttl=15, show_spinner=False)
+def _consultar_marcaciones_empleado_cached(pin_limpio: str) -> tuple[int, dict[str, int]]:
+    variantes = _variantes_pin_sql(pin_limpio)
+    if not variantes:
         return 0, {}
 
     tablas = _obtener_tablas_publicas()
@@ -347,6 +374,7 @@ def _consultar_marcaciones_empleado(pin_str: str) -> tuple[int, dict[str, int]]:
 
     detalle: dict[str, int] = {}
     total = 0
+    ph = ", ".join(["%s"] * len(variantes))
 
     for tabla in tablas_marc:
         cols = obtener_columnas_tabla(tabla)
@@ -359,11 +387,13 @@ def _consultar_marcaciones_empleado(pin_str: str) -> tuple[int, dict[str, int]]:
         try:
             df_vals = run_query(
                 f"""
-                SELECT {col_pin}::text AS pin_ref, COUNT(*)::int AS cnt
+                SELECT TRIM({col_pin}::text) AS pin_ref, COUNT(*)::int AS cnt
                 FROM {tabla}
-                WHERE {col_pin} IS NOT NULL AND TRIM({col_pin}::text) <> ''
-                GROUP BY {col_pin};
+                WHERE {col_pin} IS NOT NULL
+                  AND TRIM({col_pin}::text) IN ({ph})
+                GROUP BY TRIM({col_pin}::text);
                 """,
+                tuple(variantes),
                 fetch=True,
             )
             if df_vals.empty:
@@ -373,15 +403,21 @@ def _consultar_marcaciones_empleado(pin_str: str) -> tuple[int, dict[str, int]]:
             for _, rv in df_vals.iterrows():
                 p_ref = limpiar_pin_raw(rv["pin_ref"])
                 cnt_v = int(rv["cnt"] or 0)
-                if cnt_v <= 0:
-                    continue
-                if p_ref == pin_limpio or (match_pin and p_ref == match_pin):
+                if cnt_v > 0 and (p_ref == pin_limpio or (match_pin and p_ref == match_pin)):
                     detalle[tabla] = detalle.get(tabla, 0) + cnt_v
                     total += cnt_v
         except Exception:
             continue
 
     return total, detalle
+
+
+def _consultar_marcaciones_empleado(pin_str: str) -> tuple[int, dict[str, int]]:
+    pin_limpio = limpiar_pin_raw(pin_str)
+    if not pin_limpio:
+        return 0, {}
+    total, detalle = _consultar_marcaciones_empleado_cached(pin_limpio)
+    return int(total), dict(detalle)
 
 
 def validar_operacion_empleado(
@@ -408,16 +444,18 @@ def validar_operacion_empleado(
     return True, ""
 
 
-def consultar_registros_asociados_pin(pin_str: str) -> dict:
-    pin_limpio = limpiar_pin_raw(pin_str)
+@st.cache_data(ttl=15, show_spinner=False)
+def _consultar_registros_asociados_pin_cached(pin_limpio: str) -> dict:
+    variantes = _variantes_pin_sql(pin_limpio)
     detalle: dict[str, int] = {}
     total = 0
 
-    if not pin_limpio:
+    if not variantes:
         return {"total": 0, "tiene_registros": False, "detalle": detalle}
 
     tablas = _obtener_tablas_publicas()
     tablas_excluir = {"empleados", "empleado_haciendas"}
+    ph = ", ".join(["%s"] * len(variantes))
 
     for tabla in sorted(tablas):
         if tabla in tablas_excluir:
@@ -432,11 +470,13 @@ def consultar_registros_asociados_pin(pin_str: str) -> dict:
         try:
             df_vals = run_query(
                 f"""
-                SELECT {col_pin}::text AS pin_ref, COUNT(*)::int AS cnt
+                SELECT TRIM({col_pin}::text) AS pin_ref, COUNT(*)::int AS cnt
                 FROM {tabla}
-                WHERE {col_pin} IS NOT NULL AND TRIM({col_pin}::text) <> ''
-                GROUP BY {col_pin};
+                WHERE {col_pin} IS NOT NULL
+                  AND TRIM({col_pin}::text) IN ({ph})
+                GROUP BY TRIM({col_pin}::text);
                 """,
+                tuple(variantes),
                 fetch=True,
             )
             if df_vals.empty:
@@ -446,9 +486,7 @@ def consultar_registros_asociados_pin(pin_str: str) -> dict:
             for _, rv in df_vals.iterrows():
                 p_ref = limpiar_pin_raw(rv["pin_ref"])
                 cnt_v = int(rv["cnt"] or 0)
-                if cnt_v <= 0:
-                    continue
-                if p_ref == pin_limpio or (match_pin and p_ref == match_pin):
+                if cnt_v > 0 and (p_ref == pin_limpio or (match_pin and p_ref == match_pin)):
                     detalle[tabla] = detalle.get(tabla, 0) + cnt_v
                     total += cnt_v
         except Exception:
@@ -458,6 +496,16 @@ def consultar_registros_asociados_pin(pin_str: str) -> dict:
         "total": total,
         "tiene_registros": total > 0,
         "detalle": detalle,
+    }
+
+
+def consultar_registros_asociados_pin(pin_str: str) -> dict:
+    pin_limpio = limpiar_pin_raw(pin_str)
+    res = _consultar_registros_asociados_pin_cached(pin_limpio)
+    return {
+        "total": int(res["total"]),
+        "tiene_registros": bool(res["tiene_registros"]),
+        "detalle": dict(res["detalle"]),
     }
 
 
@@ -680,35 +728,38 @@ def sincronizar_usuario_relojes_pull(
     return ok_count, errores, total_tpls_env
 
 
-def obtener_conteo_biometria(
-    pins: list[str],
-    todos_pins_bd: list[str] | None = None,
-) -> dict[str, tuple[int, int]]:
-    conteos: dict[str, list[int]] = {str(p): [0, 0] for p in pins}
+@st.cache_data(ttl=10, show_spinner=False)
+def _obtener_conteo_biometria_cached(pins_tuple: tuple[str, ...]) -> dict[str, tuple[int, int]]:
+    pins = [limpiar_pin_raw(p) for p in pins_tuple if limpiar_pin_raw(p)]
+    conteos: dict[str, list[int]] = {p: [0, 0] for p in pins}
     if not pins:
-        return {k: (0, 0) for k in conteos}
+        return {}
 
-    pool_pins = list(
-        dict.fromkeys([str(p) for p in pins] + [str(p) for p in (todos_pins_bd or []) if str(p).strip()])
-    )
+    variantes_set: set[str] = set()
+    for p in pins:
+        variantes_set.update(_variantes_pin_sql(p))
+    variantes = sorted(variantes_set)
+    ph = ", ".join(["%s"] * len(variantes))
     tablas = _obtener_tablas_publicas()
 
-    if "biometria_empleados" in tablas:
+    if "biometria_empleados" in tablas and variantes:
         try:
             df_bio = run_query(
-                """
-                SELECT pin_empleado::text AS pin_ref,
+                f"""
+                SELECT TRIM(pin_empleado::text) AS pin_ref,
                        UPPER(TRIM(COALESCE(tipo_biometria, ''))) AS tipo_bio,
                        COUNT(*)::int AS cnt
                 FROM biometria_empleados
-                WHERE pin_empleado IS NOT NULL AND TRIM(pin_empleado::text) <> ''
-                GROUP BY pin_empleado, UPPER(TRIM(COALESCE(tipo_biometria, '')));
+                WHERE pin_empleado IS NOT NULL
+                  AND TRIM(pin_empleado::text) IN ({ph})
+                GROUP BY TRIM(pin_empleado::text), UPPER(TRIM(COALESCE(tipo_biometria, '')));
                 """,
+                tuple(variantes),
                 fetch=True,
             )
             for _, rb in df_bio.iterrows():
                 p_ref = str(rb["pin_ref"]).strip()
-                p_match, _ = resolver_pin_unico_en_candidatos(p_ref, pool_pins)
+                p_match, _ = resolver_pin_unico_en_candidatos(p_ref, pins)
                 t_val = str(rb["tipo_bio"] or "")
                 cnt_v = int(rb["cnt"] or 0)
                 if p_match and p_match in conteos:
@@ -727,25 +778,29 @@ def obtener_conteo_biometria(
     ]
 
     for tabla in candidatas_tablas:
+        if not variantes:
+            break
         try:
             cols_set = obtener_columnas_tabla(tabla)
             if not cols_set:
                 continue
-            cols = list(cols_set)
-            col_pin = next((c for c in ("pin_empleado", "pin", "empleado_pin", "cedula", "user_pin") if c in cols), None)
+            col_pin = next(
+                (c for c in ("pin_empleado", "pin", "empleado_pin", "cedula", "user_pin") if c in cols_set),
+                None,
+            )
             if not col_pin:
                 continue
 
             col_tipo = next(
-                (c for c in ("tipo", "tipo_biometria", "bio_type", "template_type", "categoria") if c in cols),
+                (c for c in ("tipo", "tipo_biometria", "bio_type", "template_type", "categoria") if c in cols_set),
                 None,
             )
             col_huellas = next(
-                (c for c in ("huellas", "num_huellas", "finger_count", "cant_huellas") if c in cols),
+                (c for c in ("huellas", "num_huellas", "finger_count", "cant_huellas") if c in cols_set),
                 None,
             )
             col_rostros = next(
-                (c for c in ("rostros", "num_rostros", "face_count", "cant_rostros") if c in cols),
+                (c for c in ("rostros", "num_rostros", "face_count", "cant_rostros") if c in cols_set),
                 None,
             )
 
@@ -754,34 +809,34 @@ def obtener_conteo_biometria(
                 sel_r = f"COALESCE(SUM({col_rostros}), 0)" if col_rostros else "0"
                 df_b = run_query(
                     f"""
-                    SELECT {col_pin}::text AS pin_ref, {sel_h}::int AS h_cnt, {sel_r}::int AS r_cnt
+                    SELECT TRIM({col_pin}::text) AS pin_ref, {sel_h}::int AS h_cnt, {sel_r}::int AS r_cnt
                     FROM {tabla}
-                    WHERE {col_pin} IS NOT NULL AND TRIM({col_pin}::text) <> ''
-                    GROUP BY {col_pin};
+                    WHERE {col_pin} IS NOT NULL AND TRIM({col_pin}::text) IN ({ph})
+                    GROUP BY TRIM({col_pin}::text);
                     """,
+                    tuple(variantes),
                     fetch=True,
                 )
                 for _, rb in df_b.iterrows():
-                    p_ref = str(rb["pin_ref"]).strip()
-                    p_match, _ = resolver_pin_unico_en_candidatos(p_ref, pool_pins)
+                    p_match, _ = resolver_pin_unico_en_candidatos(str(rb["pin_ref"]).strip(), pins)
                     if p_match and p_match in conteos:
                         conteos[p_match][0] += int(rb["h_cnt"] or 0)
                         conteos[p_match][1] += int(rb["r_cnt"] or 0)
             elif col_tipo:
                 df_b = run_query(
                     f"""
-                    SELECT {col_pin}::text AS pin_ref,
+                    SELECT TRIM({col_pin}::text) AS pin_ref,
                            LOWER(COALESCE({col_tipo}::text, '')) AS tipo_val,
                            COUNT(*)::int AS cnt
                     FROM {tabla}
-                    WHERE {col_pin} IS NOT NULL AND TRIM({col_pin}::text) <> ''
-                    GROUP BY {col_pin}, {col_tipo};
+                    WHERE {col_pin} IS NOT NULL AND TRIM({col_pin}::text) IN ({ph})
+                    GROUP BY TRIM({col_pin}::text), {col_tipo};
                     """,
+                    tuple(variantes),
                     fetch=True,
                 )
                 for _, rb in df_b.iterrows():
-                    p_ref = str(rb["pin_ref"]).strip()
-                    p_match, _ = resolver_pin_unico_en_candidatos(p_ref, pool_pins)
+                    p_match, _ = resolver_pin_unico_en_candidatos(str(rb["pin_ref"]).strip(), pins)
                     t_val = str(rb["tipo_val"] or "")
                     cnt_v = int(rb["cnt"] or 0)
                     if p_match and p_match in conteos:
@@ -792,16 +847,16 @@ def obtener_conteo_biometria(
             else:
                 df_b = run_query(
                     f"""
-                    SELECT {col_pin}::text AS pin_ref, COUNT(*)::int AS cnt
+                    SELECT TRIM({col_pin}::text) AS pin_ref, COUNT(*)::int AS cnt
                     FROM {tabla}
-                    WHERE {col_pin} IS NOT NULL AND TRIM({col_pin}::text) <> ''
-                    GROUP BY {col_pin};
+                    WHERE {col_pin} IS NOT NULL AND TRIM({col_pin}::text) IN ({ph})
+                    GROUP BY TRIM({col_pin}::text);
                     """,
+                    tuple(variantes),
                     fetch=True,
                 )
                 for _, rb in df_b.iterrows():
-                    p_ref = str(rb["pin_ref"]).strip()
-                    p_match, _ = resolver_pin_unico_en_candidatos(p_ref, pool_pins)
+                    p_match, _ = resolver_pin_unico_en_candidatos(str(rb["pin_ref"]).strip(), pins)
                     if p_match and p_match in conteos:
                         if "rostro" in tabla or "face" in tabla:
                             conteos[p_match][1] += int(rb["cnt"] or 0)
@@ -811,6 +866,24 @@ def obtener_conteo_biometria(
             continue
 
     return {k: (v[0], v[1]) for k, v in conteos.items()}
+
+
+def obtener_conteo_biometria(
+    pins: list[str],
+    todos_pins_bd: list[str] | None = None,
+) -> dict[str, tuple[int, int]]:
+    pins_limpios = [limpiar_pin_raw(p) for p in pins if limpiar_pin_raw(p)]
+    if not pins_limpios:
+        return {}
+    res = _obtener_conteo_biometria_cached(tuple(dict.fromkeys(pins_limpios)))
+    return {p: res.get(p, (0, 0)) for p in pins_limpios}
+
+
+def limpiar_caches_empleados() -> None:
+    cargar_cargos_bd.clear()
+    _consultar_marcaciones_empleado_cached.clear()
+    _consultar_registros_asociados_pin_cached.clear()
+    _obtener_conteo_biometria_cached.clear()
 
 
 def get_biometricos_area(empacadora_id: int, area: str | None = None) -> pd.DataFrame:
@@ -883,7 +956,7 @@ def eliminar_empleado_con_baja_adms(pin_target: str, nombres_emp: str) -> None:
         sincronizar_usuario_relojes_pull(pin_target, nombres_emp, permisos_prev, activo=False)
 
     run_query("DELETE FROM empleados WHERE pin=%s;", (pin_target,))
-    cargar_cargos_bd.clear()
+    limpiar_caches_empleados()
 
 
 def guardar_permisos_empleado(cur, pin_limpio: str, asignaciones: list[tuple[int, str]]) -> None:
@@ -1008,27 +1081,71 @@ def guardar_conteo_biometria_manual(
     h_objetivo = max(0, int(cant_huellas or 0))
     r_objetivo = max(0, int(cant_rostros or 0))
 
+    cols_bio = obtener_columnas_tabla("biometria_empleados")
+    tiene_tipo_bio = "tipo_biometria" in cols_bio
+    tiene_slot = "indice_slot" in cols_bio
+    tiene_clave = "clave_biometria" in cols_bio
+    tiene_ref = "plantilla_ref" in cols_bio
+    tiene_origen = "origen" in cols_bio
+    tiene_act = "actualizado_en" in cols_bio
+
     for tipo_bio, objetivo in (("HUELLA", h_objetivo), ("ROSTRO", r_objetivo)):
-        cur.execute(
-            """
-            DELETE FROM biometria_empleados
-            WHERE pin_empleado = %s
-              AND tipo_biometria = %s
-              AND indice_slot >= %s;
-            """,
-            (pin_limpio, tipo_bio, objetivo),
-        )
-        for slot_idx in range(objetivo):
-            cur.execute(
-                """
-                INSERT INTO biometria_empleados (
-                    pin_empleado, tipo_biometria, indice_slot, plantilla_ref, origen, actualizado_en
-                )
-                VALUES (%s, %s, %s, %s, 'MANUAL', NOW())
-                ON CONFLICT (pin_empleado, tipo_biometria, indice_slot)
-                DO UPDATE SET
-                    origen = 'MANUAL',
-                    actualizado_en = NOW();
-                """,
-                (pin_limpio, tipo_bio, slot_idx, f"MANUAL_{tipo_bio}_{slot_idx + 1}"),
+        if tiene_slot:
+            cond_tipo = (
+                "(UPPER(TRIM(COALESCE(tipo, ''))) = %s OR UPPER(TRIM(COALESCE(tipo_biometria, ''))) = %s)"
+                if tiene_tipo_bio
+                else "UPPER(TRIM(COALESCE(tipo, ''))) = %s"
             )
+            params_del = [pin_limpio, tipo_bio, tipo_bio, objetivo] if tiene_tipo_bio else [pin_limpio, tipo_bio, objetivo]
+            cur.execute(
+                f"""
+                DELETE FROM biometria_empleados
+                WHERE pin_empleado = %s
+                  AND {cond_tipo}
+                  AND COALESCE(indice_slot, 0) >= %s;
+                """,
+                tuple(params_del),
+            )
+
+        for slot_idx in range(objetivo):
+            ref_manual = f"MANUAL_{tipo_bio}_{slot_idx + 1}"
+            clave_manual = f"MANUAL:{tipo_bio}:{slot_idx}"
+
+            ins_cols = ["pin_empleado", "tipo"]
+            ins_vals = [pin_limpio, tipo_bio]
+
+            if tiene_tipo_bio:
+                ins_cols.append("tipo_biometria")
+                ins_vals.append(tipo_bio)
+            if tiene_slot:
+                ins_cols.append("indice_slot")
+                ins_vals.append(slot_idx)
+            if tiene_ref:
+                ins_cols.append("plantilla_ref")
+                ins_vals.append(ref_manual)
+            if tiene_clave:
+                ins_cols.append("clave_biometria")
+                ins_vals.append(clave_manual)
+            if tiene_origen:
+                ins_cols.append("origen")
+                ins_vals.append("MANUAL")
+            if tiene_act:
+                ins_cols.append("actualizado_en")
+                ins_vals.append("NOW()")
+
+            placeholders = ", ".join("NOW()" if v == "NOW()" else "%s" for v in ins_vals)
+            params_ins = [v for v in ins_vals if v != "NOW()"]
+
+            cur.execute("SAVEPOINT sp_bio_manual;")
+            try:
+                cur.execute(
+                    f"""
+                    INSERT INTO biometria_empleados ({", ".join(ins_cols)})
+                    VALUES ({placeholders})
+                    ON CONFLICT DO NOTHING;
+                    """,
+                    tuple(params_ins),
+                )
+                cur.execute("RELEASE SAVEPOINT sp_bio_manual;")
+            except Exception:
+                cur.execute("ROLLBACK TO SAVEPOINT sp_bio_manual;")

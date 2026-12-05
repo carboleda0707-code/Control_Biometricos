@@ -380,7 +380,9 @@ def obtener_plantillas_empleado_bd(cur, pin_empleado: str) -> list[dict]:
     prioriza `biometria_empleados.plantilla_raw` y completa desde `plantillas_biometricas.plantilla_b64`.
     """
     pin_limpio = str(pin_empleado or "").strip()
-    pines_candidatos = list({p for p in (pin_limpio, *candidatos_cedula_ec(pin_limpio), normalizar_pin(pin_limpio)) if p})
+    pines_candidatos = list(
+        {p for p in (pin_limpio, *candidatos_cedula_ec(pin_limpio), normalizar_pin(pin_limpio)) if p}
+    )
     if not pines_candidatos:
         return []
 
@@ -557,8 +559,7 @@ def repartir_plantillas_empleado_a_permitidos(
         if tiene_push:
             _asegurar_cola_push_biometria(cur)
 
-        pin_zk = pin_limpio if pin_limpio else pin_norm
-        uid_base = _uid_desde_pin(pin_zk, set())
+        pin_zk = normalizar_pin(pin_limpio or pin_norm)
 
         for dev in destinos:
             sn_dest = str(dev["sn"]).strip()
@@ -648,16 +649,20 @@ def repartir_plantillas_empleado_a_permitidos(
             conn_zk = None
             try:
                 conn_zk = zk.connect()
-                uid_eff = uid_base
+                uids_en_uso: set[int] = set()
+                uid_existente = None
                 try:
                     for u in conn_zk.get_users() or []:
-                        if normalizar_pin(getattr(u, "user_id", "") or "") == normalizar_pin(pin_zk):
-                            u_existente = int(getattr(u, "uid", 0) or 0)
-                            if 1 <= u_existente <= 65535:
-                                uid_eff = u_existente
-                            break
+                        u_uid = int(getattr(u, "uid", 0) or 0)
+                        u_pin = normalizar_pin(getattr(u, "user_id", "") or "")
+                        if 1 <= u_uid <= 65535:
+                            uids_en_uso.add(u_uid)
+                        if u_pin == pin_zk and 1 <= u_uid <= 65535 and uid_existente is None:
+                            uid_existente = u_uid
                 except Exception:
                     pass
+
+                uid_eff = uid_existente if uid_existente is not None else _uid_desde_pin(pin_zk, uids_en_uso)
 
                 conn_zk.set_user(
                     uid=uid_eff,
