@@ -17,11 +17,67 @@ def _run_query(sql: str, params=None, fetch: bool = False):
     try:
         cur.execute(sql, params or ())
         if fetch:
-            cols = [d[0] for d in cur.description]
+            cols = [d[0] for d in cur.description] if cur.description else []
             rows = cur.fetchall()
+            conn.commit()
             return pd.DataFrame(rows, columns=cols)
         conn.commit()
         return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+        conn.close()
+
+
+def _guardar_turno_con_horarios(
+    edit_tid: int | None,
+    reg_id_val: int | None,
+    cod_limpio: str,
+    nom_limpio: str,
+    horario_ids_ordenados: list[int],
+) -> None:
+    """Guarda o actualiza un turno y sus horarios en una única transacción atómica."""
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        if edit_tid is not None:
+            cur.execute(
+                "UPDATE rrhh_turnos SET codigo = %s, nombre = %s, regla_id = %s WHERE id = %s RETURNING id;",
+                (cod_limpio, nom_limpio, reg_id_val, int(edit_tid)),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise RuntimeError(f"No se encontró el turno con id={edit_tid} para actualizar.")
+            turno_id_final = int(row[0])
+        else:
+            cur.execute(
+                """
+                INSERT INTO rrhh_turnos (regla_id, codigo, nombre)
+                VALUES (%s, %s, %s)
+                RETURNING id;
+                """,
+                (reg_id_val, cod_limpio, nom_limpio),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise RuntimeError("No se obtuvo el ID generado al insertar el turno.")
+            turno_id_final = int(row[0])
+
+        cur.execute("DELETE FROM rrhh_turno_horarios WHERE turno_id = %s;", (turno_id_final,))
+        for orden_idx, hid_val in enumerate(horario_ids_ordenados, start=1):
+            cur.execute(
+                """
+                INSERT INTO rrhh_turno_horarios (turno_id, horario_id, orden)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (turno_id, horario_id)
+                DO UPDATE SET orden = EXCLUDED.orden;
+                """,
+                (turno_id_final, int(hid_val), int(orden_idx)),
+            )
+
+        conn.commit()
     except Exception:
         conn.rollback()
         raise
@@ -171,39 +227,29 @@ def render_turnos():
                 reg_id_val = mapa_reg.get(reg_lbl)
                 cod_limpio = cod_t.strip().upper()
                 nom_limpio = nom_t.strip()
-                if edit_tid is not None:
-                    _run_query(
-                        "UPDATE rrhh_turnos SET codigo = %s, nombre = %s, regla_id = %s WHERE id = %s;",
-                        (cod_limpio, nom_limpio, reg_id_val, int(edit_tid)),
+                horario_ids = [int(mapa_hor[h_lbl]) for h_lbl in hor_sel_labels if h_lbl in mapa_hor]
+
+                try:
+                    _guardar_turno_con_horarios(
+                        edit_tid=int(edit_tid) if edit_tid is not None else None,
+                        reg_id_val=int(reg_id_val) if reg_id_val is not None else None,
+                        cod_limpio=cod_limpio,
+                        nom_limpio=nom_limpio,
+                        horario_ids_ordenados=horario_ids,
                     )
-                    turno_id_final = int(edit_tid)
                     st.session_state.rrhh_edit_turno_id = None
                     st.session_state.rrhh_turno_form_loaded_id = None
-                else:
-                    df_ins = _run_query(
-                        """
-                        INSERT INTO rrhh_turnos (regla_id, codigo, nombre)
-                        VALUES (%s, %s, %s)
-                        RETURNING id;
-                        """,
-                        (reg_id_val, cod_limpio, nom_limpio),
-                        fetch=True,
-                    )
-                    turno_id_final = int(df_ins.iloc[0]["id"])
-                    st.session_state.rrhh_turno_form_loaded_id = None
-
-                _run_query("DELETE FROM rrhh_turno_horarios WHERE turno_id = %s;", (turno_id_final,))
-                for orden_idx, h_lbl in enumerate(hor_sel_labels, start=1):
-                    _run_query(
-                        """
-                        INSERT INTO rrhh_turno_horarios (turno_id, horario_id, orden)
-                        VALUES (%s, %s, %s)
-                        ON CONFLICT DO NOTHING;
-                        """,
-                        (turno_id_final, mapa_hor[h_lbl], orden_idx),
-                    )
-                st.success("Turno guardado correctamente.")
-                st.rerun()
+                    st.success("Turno guardado correctamente.")
+                    st.rerun()
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if "23505" in msg or "rrhh_turnos_codigo_key" in msg or "duplicate key" in msg:
+                        st.error(
+                            f"Ya existe un turno con el código '{cod_limpio}'. "
+                            "Usa otro código o edita el turno desde el listado inferior."
+                        )
+                    else:
+                        raise
 
         if edit_tid is not None and b_cancel.button("Cancelar edición", key="btn_cancel_turno"):
             st.session_state.rrhh_edit_turno_id = None

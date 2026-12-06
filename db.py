@@ -159,7 +159,7 @@ def _crear_funciones_equivalencia_pin(cur) -> None:
 
 
 def _crear_tablas_rrhh(cur) -> None:
-    """Crea y migra las tablas del módulo de RR. HH. (reglas, horarios, turnos y asignaciones)."""
+    """Crea y migra las tablas del módulo de RR. HH. (reglas, horarios, turnos, asignaciones y horas extras)."""
     cur.execute("""
         CREATE TABLE IF NOT EXISTS rrhh_reglas_jornada (
             id SERIAL PRIMARY KEY,
@@ -170,6 +170,10 @@ def _crear_tablas_rrhh(cur) -> None:
             horas_semanales NUMERIC(5, 2) NOT NULL DEFAULT 40.00 CHECK (horas_semanales > 0),
             tolerancia_entrada_min INT NOT NULL DEFAULT 10 CHECK (tolerancia_entrada_min >= 0),
             tolerancia_salida_min INT NOT NULL DEFAULT 10 CHECK (tolerancia_salida_min >= 0),
+            max_horas_extras_dia NUMERIC(6, 2) NOT NULL DEFAULT 4.00 CHECK (max_horas_extras_dia >= 0),
+            max_horas_extras_sem NUMERIC(6, 2) NOT NULL DEFAULT 12.00 CHECK (max_horas_extras_sem >= 0),
+            max_horas_extras_qui NUMERIC(6, 2) NOT NULL DEFAULT 24.00 CHECK (max_horas_extras_qui >= 0),
+            max_horas_extras_mes NUMERIC(6, 2) NOT NULL DEFAULT 48.00 CHECK (max_horas_extras_mes >= 0),
             descontar_receso_defecto BOOLEAN NOT NULL DEFAULT TRUE,
             activo BOOLEAN NOT NULL DEFAULT TRUE,
             creado_en TIMESTAMP NOT NULL DEFAULT NOW()
@@ -184,6 +188,10 @@ def _crear_tablas_rrhh(cur) -> None:
     cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS horas_semanales NUMERIC(5, 2) NOT NULL DEFAULT 40.00;")
     cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS tolerancia_entrada_min INT NOT NULL DEFAULT 10;")
     cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS tolerancia_salida_min INT NOT NULL DEFAULT 10;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS max_horas_extras_dia NUMERIC(6, 2) NOT NULL DEFAULT 4.00;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS max_horas_extras_sem NUMERIC(6, 2) NOT NULL DEFAULT 12.00;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS max_horas_extras_qui NUMERIC(6, 2) NOT NULL DEFAULT 24.00;")
+    cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS max_horas_extras_mes NUMERIC(6, 2) NOT NULL DEFAULT 48.00;")
     cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS descontar_receso_defecto BOOLEAN NOT NULL DEFAULT TRUE;")
     cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS activo BOOLEAN NOT NULL DEFAULT TRUE;")
     cur.execute("ALTER TABLE rrhh_reglas_jornada ADD COLUMN IF NOT EXISTS creado_en TIMESTAMP NOT NULL DEFAULT NOW();")
@@ -276,6 +284,37 @@ def _crear_tablas_rrhh(cur) -> None:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_rrhh_asig_emp ON rrhh_asignaciones (pin_empleado, activo);")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_rrhh_asig_cargo ON rrhh_asignaciones (cargo_id, activo);")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_rrhh_asig_dep ON rrhh_asignaciones (departamento_id, activo);")
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS rrhh_calculo_horas_extras (
+            id SERIAL PRIMARY KEY,
+            pin_empleado VARCHAR(30) NOT NULL REFERENCES empleados(pin) ON DELETE CASCADE,
+            fecha DATE NOT NULL,
+            periodo_tipo VARCHAR(16) NOT NULL DEFAULT 'DIARIO',
+            regla_id INT REFERENCES rrhh_reglas_jornada(id) ON DELETE SET NULL,
+            horas_extras_reales NUMERIC(6, 2) NOT NULL DEFAULT 0.00,
+            horas_extras_calculadas NUMERIC(6, 2) NOT NULL DEFAULT 0.00,
+            horas_extras_excedentes NUMERIC(6, 2) NOT NULL DEFAULT 0.00,
+            tope_aplicado NUMERIC(6, 2) NOT NULL DEFAULT 0.00,
+            estado_rrhh VARCHAR(32) NOT NULL DEFAULT 'APROBADO',
+            justificacion_hora_extras TEXT NOT NULL DEFAULT '',
+            revisado_por VARCHAR(120),
+            revisado_en TIMESTAMP,
+            creado_en TIMESTAMP NOT NULL DEFAULT NOW(),
+            CONSTRAINT uq_rrhh_he_pin_fecha_periodo UNIQUE (pin_empleado, fecha, periodo_tipo)
+        );
+    """)
+
+    cur.execute("ALTER TABLE rrhh_calculo_horas_extras ADD COLUMN IF NOT EXISTS justificacion_hora_extras TEXT NOT NULL DEFAULT '';")
+    cur.execute("ALTER TABLE rrhh_calculo_horas_extras ADD COLUMN IF NOT EXISTS horas_extras_reales NUMERIC(6, 2) NOT NULL DEFAULT 0.00;")
+    cur.execute("ALTER TABLE rrhh_calculo_horas_extras ADD COLUMN IF NOT EXISTS horas_extras_calculadas NUMERIC(6, 2) NOT NULL DEFAULT 0.00;")
+    cur.execute("ALTER TABLE rrhh_calculo_horas_extras ADD COLUMN IF NOT EXISTS horas_extras_excedentes NUMERIC(6, 2) NOT NULL DEFAULT 0.00;")
+    cur.execute("ALTER TABLE rrhh_calculo_horas_extras ADD COLUMN IF NOT EXISTS tope_aplicado NUMERIC(6, 2) NOT NULL DEFAULT 0.00;")
+    cur.execute("ALTER TABLE rrhh_calculo_horas_extras ADD COLUMN IF NOT EXISTS estado_rrhh VARCHAR(32) NOT NULL DEFAULT 'APROBADO';")
+    cur.execute("ALTER TABLE rrhh_calculo_horas_extras ADD COLUMN IF NOT EXISTS revisado_por VARCHAR(120);")
+    cur.execute("ALTER TABLE rrhh_calculo_horas_extras ADD COLUMN IF NOT EXISTS revisado_en TIMESTAMP;")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_rrhh_he_pin_fecha ON rrhh_calculo_horas_extras (pin_empleado, fecha);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_rrhh_he_estado ON rrhh_calculo_horas_extras (estado_rrhh, fecha);")
 
 
 def _crear_tablas_biometria(cur) -> None:
@@ -573,7 +612,7 @@ def init_db():
             BEGIN
                 IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rrhhconsulta_ia') THEN
                     GRANT SELECT ON v_marcaciones_detalle, v_empleados_autorizaciones TO rrhhconsulta_ia;
-                    GRANT SELECT ON biometria_empleados, rrhh_reglas_jornada, rrhh_horarios, rrhh_turnos, rrhh_turno_horarios, rrhh_asignaciones TO rrhhconsulta_ia;
+                    GRANT SELECT ON biometria_empleados, rrhh_reglas_jornada, rrhh_horarios, rrhh_turnos, rrhh_turno_horarios, rrhh_asignaciones, rrhh_calculo_horas_extras TO rrhhconsulta_ia;
                 END IF;
             END
             $$;

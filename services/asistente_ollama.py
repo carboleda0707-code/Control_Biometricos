@@ -1,14 +1,49 @@
 # -*- coding: utf-8 -*-
-from datetime import date, time, timedelta
+from calendar import monthrange
+from configparser import ConfigParser
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
 import re
+import sys
+import unicodedata
 import httpx
 import ollama
 import pandas as pd
 import streamlit as st
 
+_ROOT_DIR = str(Path(__file__).resolve().parent.parent)
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
 from config import settings
 from db import get_conn
 from excel_engine import generar_excel_reporte_df
+
+MESES_ES = {
+    "enero": 1,
+    "febrero": 2,
+    "marzo": 3,
+    "abril": 4,
+    "mayo": 5,
+    "junio": 6,
+    "julio": 7,
+    "agosto": 8,
+    "septiembre": 9,
+    "setiembre": 9,
+    "octubre": 10,
+    "noviembre": 11,
+    "diciembre": 12,
+}
+
+
+def _normalizar_texto(texto: str | None) -> str:
+    """Elimina tildes, pasa a minúsculas y compacta espacios para búsquedas flexibles."""
+    s = str(texto or "").strip().lower()
+    if not s:
+        return ""
+    s = unicodedata.normalize("NFD", s)
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    return " ".join(re.findall(r"[a-z0-9]+", s))
 
 
 def _ejecutar_select_bd(sql: str, params: tuple | list = ()) -> pd.DataFrame:
@@ -29,107 +64,349 @@ def _ejecutar_select_bd(sql: str, params: tuple | list = ()) -> pd.DataFrame:
         conn.close()
 
 
+def _parsear_hora_cfg(raw_val: str | None, fallback: time) -> time:
+    s = str(raw_val or "").strip()
+    if not s:
+        return fallback
+    for fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            return datetime.strptime(s, fmt).time()
+        except ValueError:
+            continue
+    return fallback
+
+
 @st.cache_data(ttl=120, show_spinner=False)
-def _cargar_haciendas_activas() -> list[dict]:
-    """Cachea haciendas/empacadoras activas para evitar abrir conexiones en cada evaluación."""
+def _obtener_horario_comedor_cfg() -> tuple[time, time]:
+    """Lee el rango horario de comedor desde config.ini con respaldo a settings/11:00-14:30."""
+    h_ini_def = time(11, 0, 0)
+    h_fin_def = time(14, 30, 0)
+
+    rutas = [
+        Path(_ROOT_DIR) / "config.ini",
+        Path(__file__).resolve().parent / "config.ini",
+    ]
+    cfg = ConfigParser()
+    for ruta in rutas:
+        if ruta.exists() and ruta.is_file():
+            cfg.read(ruta, encoding="utf-8")
+            break
+
+    for sec in ("COMEDOR", "comedor"):
+        if cfg.has_section(sec):
+            ini_raw = cfg.get(sec, "HORA_INICIO", fallback="")
+            fin_raw = cfg.get(sec, "HORA_FIN", fallback="")
+            return (
+                _parsear_hora_cfg(ini_raw, h_ini_def),
+                _parsear_hora_cfg(fin_raw, h_fin_def),
+            )
+
+    ini_s = getattr(settings, "COMEDOR_HORA_INICIO", None)
+    fin_s = getattr(settings, "COMEDOR_HORA_FIN", None)
+    return (
+        _parsear_hora_cfg(str(ini_s) if ini_s else "", h_ini_def),
+        _parsear_hora_cfg(str(fin_s) if fin_s else "", h_fin_def),
+    )
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _cargar_catalogos_busqueda() -> dict:
+    """Cachea haciendas, departamentos, cargos y áreas desde PostgreSQL."""
+    haciendas: list[dict] = []
+    departamentos: list[dict] = []
+    cargos: list[dict] = []
+    areas: list[str] = []
+
     try:
-        df = _ejecutar_select_bd(
+        df_h = _ejecutar_select_bd(
             "SELECT id, codigo, nombre FROM empacadoras WHERE COALESCE(activa, TRUE) = TRUE;"
         )
-        return df.to_dict("records")
+        haciendas = df_h.to_dict("records")
     except Exception:
-        return []
+        pass
+
+    try:
+        df_d = _ejecutar_select_bd(
+            "SELECT id, nombre FROM departamentos WHERE COALESCE(activo, TRUE) = TRUE;"
+        )
+        departamentos = df_d.to_dict("records")
+    except Exception:
+        pass
+
+    try:
+        df_c = _ejecutar_select_bd(
+            "SELECT id, nombre FROM cargos WHERE COALESCE(activo, TRUE) = TRUE;"
+        )
+        cargos = df_c.to_dict("records")
+    except Exception:
+        pass
+
+    areas_set: set[str] = set()
+    for sql_a in (
+        "SELECT DISTINCT UPPER(TRIM(rol)) AS area FROM dispositivos WHERE rol IS NOT NULL AND TRIM(rol) <> '';",
+        "SELECT DISTINCT UPPER(TRIM(area_autorizada)) AS area FROM empleado_haciendas WHERE area_autorizada IS NOT NULL AND TRIM(area_autorizada) <> '';",
+    ):
+        try:
+            df_a = _ejecutar_select_bd(sql_a)
+            for val in df_a["area"].dropna().astype(str):
+                limpio = val.strip().upper()
+                if limpio:
+                    areas_set.add(limpio)
+        except Exception:
+            pass
+
+    areas = sorted(areas_set)
+    return {
+        "haciendas": haciendas,
+        "departamentos": departamentos,
+        "cargos": cargos,
+        "areas": areas,
+    }
 
 
-def _parsear_rango_horas(texto_low: str, es_comedor: bool) -> tuple[time | None, time | None]:
-    """Detecta rango horario explícito o aplica el horario de comedor (11:00 a 14:30)."""
-    horas_24 = re.findall(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b", texto_low)
+def _resolver_rango_fechas_texto(texto_norm: str, hoy: date) -> tuple[str | None, str | None]:
+    """Resuelve fechas explícitas, hoy/ayer, 'del X al Y', quincenas, semanas o mes completo."""
+    fechas_iso = re.findall(r"\b(\d{4}-\d{2}-\d{2})\b", texto_norm)
+    if len(fechas_iso) >= 2:
+        return fechas_iso[0], fechas_iso[1]
+    if len(fechas_iso) == 1:
+        return fechas_iso[0], fechas_iso[0]
+
+    tokens = re.findall(r"\b[a-z0-9]+\b", texto_norm)
+    if "ayer" in tokens:
+        d = (hoy - timedelta(days=1)).isoformat()
+        return d, d
+    if "hoy" in tokens:
+        d = hoy.isoformat()
+        return d, d
+
+    mes_detectado: int | None = None
+    for nombre_mes, num_mes in MESES_ES.items():
+        if re.search(rf"\b{nombre_mes}\b", texto_norm):
+            mes_detectado = num_mes
+            break
+
+    anio_match = re.search(r"\b(20\d{2})\b", texto_norm)
+    anio = int(anio_match.group(1)) if anio_match else hoy.year
+    if mes_detectado is not None and mes_detectado > hoy.month and not anio_match:
+        anio -= 1
+
+    rango_dias_match = re.search(r"\b(?:del\s+)?(\d{1,2})\s+al\s+(\d{1,2})\b", texto_norm)
+    if rango_dias_match:
+        d1 = int(rango_dias_match.group(1))
+        d2 = int(rango_dias_match.group(2))
+        mes_ref = mes_detectado or hoy.month
+        if mes_detectado is None and mes_ref > hoy.month and not anio_match:
+            anio = hoy.year - 1
+        ultimo_dia = monthrange(anio, mes_ref)[1]
+        d1 = max(1, min(d1, ultimo_dia))
+        d2 = max(d1, min(d2, ultimo_dia))
+        return date(anio, mes_ref, d1).isoformat(), date(anio, mes_ref, d2).isoformat()
+
+    if mes_detectado is not None:
+        ultimo_dia = monthrange(anio, mes_detectado)[1]
+
+        if "primera quincena" in texto_norm or "1ra quincena" in texto_norm:
+            return date(anio, mes_detectado, 1).isoformat(), date(anio, mes_detectado, 15).isoformat()
+        if "segunda quincena" in texto_norm or "2da quincena" in texto_norm:
+            return date(anio, mes_detectado, 16).isoformat(), date(anio, mes_detectado, ultimo_dia).isoformat()
+
+        if "primera semana" in texto_norm or "1ra semana" in texto_norm or "semana 1" in texto_norm:
+            return date(anio, mes_detectado, 1).isoformat(), date(anio, mes_detectado, min(7, ultimo_dia)).isoformat()
+        if "segunda semana" in texto_norm or "2da semana" in texto_norm or "semana 2" in texto_norm:
+            return date(anio, mes_detectado, min(8, ultimo_dia)).isoformat(), date(anio, mes_detectado, min(14, ultimo_dia)).isoformat()
+        if "tercera semana" in texto_norm or "3ra semana" in texto_norm or "semana 3" in texto_norm:
+            return date(anio, mes_detectado, min(15, ultimo_dia)).isoformat(), date(anio, mes_detectado, min(21, ultimo_dia)).isoformat()
+        if "cuarta semana" in texto_norm or "4ta semana" in texto_norm or "semana 4" in texto_norm:
+            return date(anio, mes_detectado, min(22, ultimo_dia)).isoformat(), date(anio, mes_detectado, ultimo_dia).isoformat()
+
+        return date(anio, mes_detectado, 1).isoformat(), date(anio, mes_detectado, ultimo_dia).isoformat()
+
+    return None, None
+
+
+def _parsear_rango_horas(texto_norm: str, es_comedor: bool) -> tuple[time | None, time | None]:
+    """Detecta rango horario explícito o aplica el horario configurado de comedor."""
+    horas_24 = re.findall(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\b", texto_norm)
     if len(horas_24) >= 2:
         h1, m1, s1 = int(horas_24[0][0]), int(horas_24[0][1]), int(horas_24[0][2] or 0)
         h2, m2, s2 = int(horas_24[1][0]), int(horas_24[1][1]), int(horas_24[1][2] or 0)
         return time(h1, m1, s1), time(h2, m2, s2)
 
-    if es_comedor or "11am" in texto_low or "11 am" in texto_low or "2:30" in texto_low or "14:30" in texto_low:
-        return time(11, 0, 0), time(14, 30, 0)
+    if es_comedor:
+        return _obtener_horario_comedor_cfg()
 
     return None, None
 
 
+def _buscar_coincidencia_catalogo(texto_norm: str, registros: list[dict], campo_nombre: str) -> tuple[int | None, str | None]:
+    """Busca coincidencia exacta por palabra/frase normalizada evitando falsos positivos parciales."""
+    if not texto_norm or not registros:
+        return None, None
+
+    palabras_texto = set(texto_norm.split())
+    variantes_palabras = set(palabras_texto)
+    for tok in list(palabras_texto):
+        if len(tok) >= 4:
+            if tok.startswith("gi"):
+                variantes_palabras.add("gui" + tok[2:])
+            elif tok.startswith("gui"):
+                variantes_palabras.add("gi" + tok[3:])
+
+    mejor_id: int | None = None
+    mejor_nombre: str | None = None
+    mejor_score = 0
+
+    for reg in registros:
+        nombre_real = str(reg.get(campo_nombre) or "").strip()
+        nom_norm = _normalizar_texto(nombre_real)
+        if not nom_norm:
+            continue
+
+        palabras_cat = [p for p in nom_norm.split() if len(p) >= 3]
+        if not palabras_cat:
+            continue
+
+        score = 0
+        if re.search(rf"\b{re.escape(nom_norm)}\b", texto_norm):
+            score = 100 + len(nom_norm)
+        else:
+            coincidencias_palabras = sum(1 for p in palabras_cat if p in variantes_palabras)
+            if coincidencias_palabras > 0:
+                score = 60 * coincidencias_palabras + len(nom_norm)
+
+        if score > mejor_score:
+            mejor_score = score
+            mejor_id = int(reg["id"])
+            mejor_nombre = nombre_real
+
+    return mejor_id, mejor_nombre
+
+
 def _extraer_criterios_pregunta(pregunta: str) -> dict:
-    """Extrae PIN, fechas, hacienda, área/localidad física, horario y tipo de reporte."""
+    """Extrae criterios y clasifica el tipo de consulta de asistencia/marcaciones."""
     texto = str(pregunta or "").strip()
-    texto_low = texto.lower()
+    texto_norm = _normalizar_texto(texto)
+    palabras = set(texto_norm.split())
     hoy = date.today()
 
     pin_match = re.search(r"\b(\d{6,15})\b", texto)
     pin = pin_match.group(1) if pin_match else None
 
-    fechas = re.findall(r"\b(\d{4}-\d{2}-\d{2})\b", texto)
-    fecha_desde = None
-    fecha_hasta = None
+    fecha_desde, fecha_hasta = _resolver_rango_fechas_texto(texto_norm, hoy)
 
-    if len(fechas) >= 2:
-        fecha_desde, fecha_hasta = fechas[0], fechas[1]
-    elif len(fechas) == 1:
-        fecha_desde = fecha_hasta = fechas[0]
-    elif "ayer" in texto_low:
-        ayer_str = (hoy - timedelta(days=1)).isoformat()
-        fecha_desde = fecha_hasta = ayer_str
-    elif "hoy" in texto_low:
-        fecha_desde = fecha_hasta = hoy.isoformat()
+    cat = _cargar_catalogos_busqueda()
+    hacienda_id, hacienda_nombre = _buscar_coincidencia_catalogo(texto_norm, cat["haciendas"], "nombre")
 
-    areas_conocidas = ("COMEDOR", "EMPAQUE", "PALETIZADO", "OFICINA", "GARITA", "CAMPO")
-    area_detectada = next((a for a in areas_conocidas if re.search(rf"\b{a.lower()}\b", texto_low)), None)
-
-    es_comedor = any(
-        k in texto_low
-        for k in ("comedor", "almuerzo", "almorzaron", "refrigerio", "11am", "11 am", "2:30", "14:30")
+    menciona_depto = any(
+        k in texto_norm
+        for k in ("departamento", "depto", "area de", "del area", "de campo", "de empaque", "de oficina", "de garita")
     )
-    if es_comedor and not area_detectada:
-        area_detectada = "COMEDOR"
+    menciona_cargo = any(
+        k in texto_norm
+        for k in ("cargo", "chofer", "operador", "supervisor", "guardia", "asistente", "jefe")
+    )
 
-    hora_desde, hora_hasta = _parsear_rango_horas(texto_low, es_comedor)
+    departamento_id, departamento_nombre = (
+        _buscar_coincidencia_catalogo(texto_norm, cat["departamentos"], "nombre")
+        if (menciona_depto or any(p in palabras for p in ("campo", "empaque", "oficina", "garita", "paletizado")))
+        else (None, None)
+    )
+    cargo_id, cargo_nombre = (
+        _buscar_coincidencia_catalogo(texto_norm, cat["cargos"], "nombre")
+        if menciona_cargo
+        else (None, None)
+    )
 
-    hacienda_id = None
-    hacienda_nombre = None
-    for row in _cargar_haciendas_activas():
-        cod = str(row.get("codigo") or "").strip().lower()
-        nom = str(row.get("nombre") or "").strip().lower()
-        if (cod and re.search(rf"\b{re.escape(cod)}\b", texto_low)) or (
-            nom and len(nom) >= 3 and nom in texto_low
-        ):
-            hacienda_id = int(row["id"])
-            hacienda_nombre = str(row["nombre"])
+    area_detectada: str | None = None
+    for ar in cat["areas"]:
+        ar_norm = _normalizar_texto(ar)
+        if ar_norm and re.search(rf"\b{re.escape(ar_norm)}\b", texto_norm):
+            area_detectada = ar
             break
 
-    es_falta = any(
-        k in texto_low
-        for k in ("no marcaron", "no marco", "no marcó", "falta", "faltas", "ausencia", "ausencias", "sin marcar", "no vinieron")
+    if not area_detectada:
+        for base_ar in ("COMEDOR", "EMPAQUE", "PALETIZADO", "OFICINA", "GARITA", "CAMPO"):
+            if _normalizar_texto(base_ar) in palabras:
+                area_detectada = base_ar
+                break
+
+    es_comedor = any(
+        k in texto_norm
+        for k in ("comedor", "almuerzo", "almorzaron", "almuerzan", "refrigerio", "comer", "comieron", "11am", "11 am", "2 30", "14 30")
     )
-    es_una_sola_marca = any(
-        k in texto_low
+    hora_desde, hora_hasta = _parsear_rango_horas(texto_norm, es_comedor)
+
+    no_marco_entrada = any(
+        k in texto_norm
         for k in (
-            "1 vez",
-            "una vez",
-            "solo 1",
-            "sólo 1",
-            "una sola",
-            "1 marcacion",
-            "1 marcación",
-            "una marcacion",
-            "una marcación",
-            "entrada o salida",
+            "no marcaron entrada",
+            "no marco entrada",
+            "sin entrada",
+            "falta entrada",
+            "faltan entrada",
+            "no registraron entrada",
+            "no registro entrada",
         )
     )
-    es_inconsistencia = any(
-        k in texto_low for k in ("inconsistencia", "inconsistencias", "impar", "desconocido")
+    no_marco_salida = any(
+        k in texto_norm
+        for k in (
+            "no marcaron salida",
+            "no marco salida",
+            "sin salida",
+            "falta salida",
+            "faltan salida",
+            "no registraron salida",
+            "no registro salida",
+        )
     )
+
+    marco_entrada = (not no_marco_entrada) and any(
+        k in texto_norm
+        for k in ("marcaron entrada", "marco entrada", "con entrada", "marcaciones de entrada", "tienen entrada")
+    )
+    marco_salida = (not no_marco_salida) and any(
+        k in texto_norm
+        for k in ("marcaron salida", "marco salida", "con salida", "marcaciones de salida", "tienen salida")
+    )
+
+    es_falta = (
+        not no_marco_entrada
+        and not no_marco_salida
+        and not marco_entrada
+        and not marco_salida
+        and any(
+            k in texto_norm
+            for k in (
+                "no marcaron",
+                "no marco",
+                "no almorzaron",
+                "no almorzo",
+                "no comieron",
+                "no comio",
+                "falta",
+                "faltas",
+                "ausencia",
+                "ausencias",
+                "sin marcar",
+                "sin marca",
+                "no vinieron",
+                "no asistieron",
+            )
+        )
+    )
+
     es_empleados = (
-        any(k in texto_low for k in ("empleados", "colaboradores", "personal", "nomina", "nómina", "registrados"))
-        and not any(
-            k in texto_low
-            for k in ("marcacion", "marcaciones", "marcaron", "almuerzo", "almorzaron", "comedor", "falta", "faltas", "no marco", "no marcó")
-        )
+        any(k in texto_norm for k in ("empleados", "colaboradores", "personal", "nomina", "registrados"))
+        and not es_falta
+        and not no_marco_entrada
+        and not no_marco_salida
+        and not marco_entrada
+        and not marco_salida
+        and not es_comedor
+        and "marcacion" not in texto_norm
+        and "marcaron" not in texto_norm
     )
 
     return {
@@ -142,209 +419,432 @@ def _extraer_criterios_pregunta(pregunta: str) -> dict:
         "area": area_detectada,
         "hacienda_id": hacienda_id,
         "hacienda_nombre": hacienda_nombre,
+        "departamento_id": departamento_id,
+        "departamento_nombre": departamento_nombre,
+        "cargo_id": cargo_id,
+        "cargo_nombre": cargo_nombre,
+        "no_marco_entrada": no_marco_entrada,
+        "no_marco_salida": no_marco_salida,
+        "marco_entrada": marco_entrada,
+        "marco_salida": marco_salida,
         "es_falta": es_falta,
-        "es_una_sola_marca": es_una_sola_marca,
-        "es_inconsistencia": es_inconsistencia,
         "es_empleados": es_empleados,
     }
 
 
+def _agregar_filtros_empleado_sql(c: dict, filtros_emp: list[str], params_emp: list) -> None:
+    if c["pin"]:
+        filtros_emp.append("(emp.pin = %s OR COALESCE(emp.cedula, '') = %s)")
+        params_emp.extend([c["pin"], c["pin"]])
+    if c["departamento_id"] is not None:
+        filtros_emp.append("emp.departamento_id = %s::int")
+        params_emp.append(int(c["departamento_id"]))
+    if c["cargo_id"] is not None:
+        filtros_emp.append("emp.cargo_id = %s::int")
+        params_emp.append(int(c["cargo_id"]))
+    if c["hacienda_id"] is not None:
+        filtros_emp.append(
+            """
+            (
+                emp.empacadora_id = %s::int
+                OR EXISTS (
+                    SELECT 1
+                    FROM empleado_haciendas eh_h
+                    WHERE eh_h.pin_empleado = emp.pin
+                      AND eh_h.empacadora_id = %s::int
+                )
+            )
+            """
+        )
+        params_emp.extend([int(c["hacienda_id"]), int(c["hacienda_id"])])
+    if c["area"] and not c["es_comedor"] and c["departamento_id"] is None:
+        filtros_emp.append(
+            """
+            EXISTS (
+                SELECT 1
+                FROM empleado_haciendas eh_a
+                WHERE eh_a.pin_empleado = emp.pin
+                  AND UPPER(TRIM(COALESCE(eh_a.area_autorizada, ''))) = UPPER(TRIM(%s::text))
+                  AND (%s::int IS NULL OR eh_a.empacadora_id = %s::int)
+            )
+            """
+        )
+        params_emp.extend([str(c["area"]), c["hacienda_id"], c["hacienda_id"]])
+
+
+_CTE_REGLA_TURNO = """
+    regla_dia AS (
+        SELECT
+            rj.hora_entrada,
+            rj.hora_salida,
+            COALESCE(rj.tolerancia_entrada_min, 0) AS tol_ent_min,
+            COALESCE(rj.tolerancia_salida_min, 0) AS tol_sal_min,
+            tur.nombre AS nombre_turno
+        FROM rrhh_asignaciones asig
+        LEFT JOIN rrhh_turnos tur ON asig.turno_id = tur.id
+        LEFT JOIN rrhh_reglas_jornada rj
+            ON COALESCE(asig.regla_id, tur.regla_id) = rj.id
+        WHERE asig.activo = TRUE
+          AND d_ref.fecha >= asig.vigente_desde
+          AND (asig.vigente_hasta IS NULL OR d_ref.fecha <= asig.vigente_hasta)
+          AND (
+              (asig.ambito = 'EMPLEADO' AND asig.pin_empleado = emp_ref.pin)
+              OR (asig.ambito = 'CARGO' AND asig.cargo_id = emp_ref.cargo_id)
+              OR (asig.ambito = 'DEPARTAMENTO' AND asig.departamento_id = emp_ref.departamento_id)
+          )
+        ORDER BY
+            CASE asig.ambito
+                WHEN 'EMPLEADO' THEN 1
+                WHEN 'CARGO' THEN 2
+                WHEN 'DEPARTAMENTO' THEN 3
+                ELSE 9
+            END ASC,
+            asig.prioridad ASC,
+            asig.id DESC
+        LIMIT 1
+    )
+"""
+
+
 def _consultar_bd_segun_pregunta(pregunta: str, seccion_key: str) -> tuple[str, str, pd.DataFrame]:
-    """Devuelve (modo_reporte, titulo, dataframe) consultando directamente PostgreSQL."""
+    """Devuelve (modo_reporte, titulo, dataframe) usando reglas/turnos vigentes del empleado."""
     c = _extraer_criterios_pregunta(pregunta)
     hoy_str = date.today().isoformat()
     f_ini = c["fecha_desde"] or hoy_str
     f_fin = c["fecha_hasta"] or f_ini
 
-    # 1. Quiénes NO marcaron (falta / ausencia) en el rango o fecha
+    # 1. Quien faltó (sin entrada y sin salida) en días con regla/turno definida
     if c["es_falta"]:
         filtros_emp = ["COALESCE(emp.activo, TRUE) = TRUE"]
         params_emp: list = []
-        if c["pin"]:
-            filtros_emp.append("(emp.pin = %s OR COALESCE(emp.cedula, '') = %s)")
-            params_emp.extend([c["pin"], c["pin"]])
-        if c["hacienda_id"] is not None:
-            filtros_emp.append(
-                "emp.pin IN (SELECT pin_empleado FROM empleado_haciendas WHERE empacadora_id = %s::int)"
-            )
-            params_emp.append(int(c["hacienda_id"]))
-        if c["area"]:
-            filtros_emp.append(
-                """
-                emp.pin IN (
-                    SELECT eh_a.pin_empleado
-                    FROM empleado_haciendas eh_a
-                    WHERE UPPER(TRIM(COALESCE(eh_a.area_autorizada, ''))) = UPPER(TRIM(%s::text))
-                      AND (%s::int IS NULL OR eh_a.empacadora_id = %s::int)
-                )
-                """
-            )
-            params_emp.extend([str(c["area"]), c["hacienda_id"], c["hacienda_id"]])
+        _agregar_filtros_empleado_sql(c, filtros_emp, params_emp)
 
-        conds_m = ["m.fecha_hora::date BETWEEN %s::date AND %s::date"]
-        params_m: list = [f_ini, f_fin]
+        conds_m = ["m.fecha_hora::date = f.fecha"]
+        params_m: list = []
         if c["hora_desde"] and c["hora_hasta"]:
             conds_m.append("m.fecha_hora::time BETWEEN %s::time AND %s::time")
             params_m.extend([c["hora_desde"].isoformat(), c["hora_hasta"].isoformat()])
         if c["hacienda_id"] is not None:
-            conds_m.append("d.empacadora_id = %s::int")
+            conds_m.append("COALESCE(d.empacadora_id, emp.empacadora_id) = %s::int")
             params_m.append(int(c["hacienda_id"]))
-        if c["area"]:
-            conds_m.append("UPPER(TRIM(COALESCE(d.rol, ''))) = UPPER(TRIM(%s::text))")
-            params_m.append(str(c["area"]))
 
         sql_faltas = f"""
+            WITH rango_dias AS (
+                SELECT generate_series(%s::date, %s::date, interval '1 day')::date AS fecha
+            ),
+            base_faltas AS (
+                SELECT
+                    f.fecha,
+                    emp.pin,
+                    emp.nombres AS empleado,
+                    COALESCE(emp_f.nombre, eh_emp.nombre, emp_d.nombre, 'Sin Hacienda') AS hacienda,
+                    COALESCE(NULLIF(TRIM(eh_area.area_autorizada), ''), NULLIF(TRIM(d_area.rol), ''), 'Sin Área') AS area_localidad,
+                    COALESCE(dept.nombre, 'Sin departamento') AS departamento,
+                    COALESCE(cg.nombre, 'Sin cargo') AS cargo,
+                    reg.nombre_turno AS turno,
+                    NULL::timestamp AS entrada,
+                    NULL::timestamp AS salida,
+                    (reg.hora_entrada IS NOT NULL OR reg.hora_salida IS NOT NULL OR reg.nombre_turno IS NOT NULL) AS tiene_regla
+                FROM rango_dias f
+                CROSS JOIN empleados emp
+                LEFT JOIN departamentos dept ON emp.departamento_id = dept.id
+                LEFT JOIN cargos cg ON emp.cargo_id = cg.id
+                LEFT JOIN empacadoras emp_d ON emp.empacadora_id = emp_d.id
+                LEFT JOIN empacadoras emp_f ON emp_f.id = %s::int
+                LEFT JOIN LATERAL (
+                    SELECT e2.nombre
+                    FROM empleado_haciendas eh2
+                    JOIN empacadoras e2 ON eh2.empacadora_id = e2.id
+                    WHERE eh2.pin_empleado = emp.pin
+                      AND (%s::int IS NULL OR eh2.empacadora_id = %s::int)
+                    ORDER BY e2.nombre ASC
+                    LIMIT 1
+                ) eh_emp ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT eh3.area_autorizada
+                    FROM empleado_haciendas eh3
+                    WHERE eh3.pin_empleado = emp.pin
+                      AND (%s::int IS NULL OR eh3.empacadora_id = %s::int)
+                    ORDER BY eh3.area_autorizada ASC
+                    LIMIT 1
+                ) eh_area ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT d2.rol
+                    FROM dispositivos d2
+                    WHERE (%s::int IS NULL OR d2.empacadora_id = %s::int)
+                      AND d2.rol IS NOT NULL
+                    ORDER BY d2.sn ASC
+                    LIMIT 1
+                ) d_area ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT
+                        rj.hora_entrada,
+                        rj.hora_salida,
+                        tur.nombre AS nombre_turno
+                    FROM rrhh_asignaciones asig
+                    LEFT JOIN rrhh_turnos tur ON asig.turno_id = tur.id
+                    LEFT JOIN rrhh_reglas_jornada rj
+                        ON COALESCE(asig.regla_id, tur.regla_id) = rj.id
+                    WHERE asig.activo = TRUE
+                      AND f.fecha >= asig.vigente_desde
+                      AND (asig.vigente_hasta IS NULL OR f.fecha <= asig.vigente_hasta)
+                      AND (
+                          (asig.ambito = 'EMPLEADO' AND asig.pin_empleado = emp.pin)
+                          OR (asig.ambito = 'CARGO' AND asig.cargo_id = emp.cargo_id)
+                          OR (asig.ambito = 'DEPARTAMENTO' AND asig.departamento_id = emp.departamento_id)
+                      )
+                    ORDER BY
+                        CASE asig.ambito
+                            WHEN 'EMPLEADO' THEN 1
+                            WHEN 'CARGO' THEN 2
+                            WHEN 'DEPARTAMENTO' THEN 3
+                            ELSE 9
+                        END ASC,
+                        asig.prioridad ASC,
+                        asig.id DESC
+                    LIMIT 1
+                ) reg ON TRUE
+                WHERE {" AND ".join(filtros_emp)}
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM marcaciones m
+                      LEFT JOIN dispositivos d ON m.sn_dispositivo = d.sn
+                      WHERE fn_resolver_empleado_pin(m.pin_empleado) = emp.pin
+                        AND {" AND ".join(conds_m)}
+                  )
+            )
             SELECT
-                emp.pin,
-                emp.nombres AS empleado,
-                COALESCE(emp_f.nombre, eh_emp.nombre, 'Sin Hacienda') AS hacienda,
-                COALESCE(dept.nombre, 'Sin departamento') AS departamento,
-                COALESCE(cg.nombre, 'Sin cargo') AS cargo,
-                COALESCE(NULLIF(TRIM(eh_area.area_autorizada), ''), NULLIF(TRIM(d_area.rol), ''), 'Sin Área') AS area_localidad
-            FROM empleados emp
-            LEFT JOIN departamentos dept ON emp.departamento_id = dept.id
-            LEFT JOIN cargos cg ON emp.cargo_id = cg.id
-            LEFT JOIN empacadoras emp_f ON emp_f.id = %s::int
-            LEFT JOIN LATERAL (
-                SELECT e2.nombre
-                FROM empleado_haciendas eh2
-                JOIN empacadoras e2 ON eh2.empacadora_id = e2.id
-                WHERE eh2.pin_empleado = emp.pin
-                ORDER BY e2.nombre ASC
-                LIMIT 1
-            ) eh_emp ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT eh3.area_autorizada
-                FROM empleado_haciendas eh3
-                WHERE eh3.pin_empleado = emp.pin
-                  AND (%s::int IS NULL OR eh3.empacadora_id = %s::int)
-                  AND (%s::text IS NULL OR UPPER(TRIM(COALESCE(eh3.area_autorizada, ''))) = UPPER(TRIM(%s::text)))
-                ORDER BY eh3.area_autorizada ASC
-                LIMIT 1
-            ) eh_area ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT d2.rol
-                FROM dispositivos d2
-                WHERE (%s::int IS NULL OR d2.empacadora_id = %s::int)
-                  AND d2.rol IS NOT NULL
-                ORDER BY d2.sn ASC
-                LIMIT 1
-            ) d_area ON TRUE
-            WHERE {" AND ".join(filtros_emp)}
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM marcaciones m
-                  JOIN dispositivos d ON m.sn_dispositivo = d.sn
-                  WHERE fn_resolver_empleado_pin(m.pin_empleado) = emp.pin
-                    AND {" AND ".join(conds_m)}
-              )
-            ORDER BY emp.nombres ASC
-            LIMIT 500;
+                fecha,
+                pin,
+                empleado,
+                hacienda,
+                area_localidad,
+                departamento,
+                cargo,
+                turno,
+                entrada,
+                salida
+            FROM base_faltas
+            WHERE (NOT EXISTS (SELECT 1 FROM rrhh_asignaciones a_chk WHERE a_chk.activo = TRUE))
+               OR tiene_regla = TRUE
+            ORDER BY fecha ASC, empleado ASC;
         """
         params_select = [
+            f_ini,
+            f_fin,
             c["hacienda_id"],
             c["hacienda_id"],
             c["hacienda_id"],
-            c["area"],
-            c["area"],
+            c["hacienda_id"],
+            c["hacienda_id"],
             c["hacienda_id"],
             c["hacienda_id"],
         ]
         df = _ejecutar_select_bd(sql_faltas, params_select + params_emp + params_m)
-        hac_txt = f" | {c['hacienda_nombre']}" if c["hacienda_nombre"] else ""
-        area_txt = f" | {c['area']}" if c["area"] else ""
-        return "faltas", f"Faltas / Sin marcación ({f_ini} a {f_fin}{hac_txt}{area_txt})", df
+        partes_tit = [f"Faltas sin entrada ni salida ({f_ini} a {f_fin})"]
+        if c["es_comedor"]:
+            partes_tit.append("Comedor")
+        if c["hacienda_nombre"]:
+            partes_tit.append(c["hacienda_nombre"])
+        if c["departamento_nombre"]:
+            partes_tit.append(f"Depto: {c['departamento_nombre']}")
+        if c["cargo_nombre"]:
+            partes_tit.append(f"Cargo: {c['cargo_nombre']}")
+        if c["pin"]:
+            partes_tit.append(f"PIN: {c['pin']}")
+        return "faltas", " | ".join(partes_tit), df
 
-    # 2. Quiénes marcaron SOLO 1 VEZ (entrada o salida) en el rango o fecha
-    if c["es_una_sola_marca"]:
+    # 2. Casos de Entrada / Salida / Sin Entrada / Sin Salida según regla/turno
+    if c["no_marco_entrada"] or c["no_marco_salida"] or c["marco_entrada"] or c["marco_salida"]:
         conds_m = ["m.fecha_hora::date BETWEEN %s::date AND %s::date"]
         params_m: list = [f_ini, f_fin]
+
         if c["pin"]:
             conds_m.append("(m.pin_empleado = %s OR COALESCE(e.cedula, '') = %s)")
             params_m.extend([c["pin"], c["pin"]])
         if c["hacienda_id"] is not None:
-            conds_m.append("d.empacadora_id = %s::int")
+            conds_m.append("COALESCE(d.empacadora_id, e.empacadora_id) = %s::int")
             params_m.append(int(c["hacienda_id"]))
-        if c["area"]:
-            conds_m.append("UPPER(TRIM(COALESCE(d.rol, ''))) = UPPER(TRIM(%s::text))")
-            params_m.append(str(c["area"]))
+        if c["departamento_id"] is not None:
+            conds_m.append("e.departamento_id = %s::int")
+            params_m.append(int(c["departamento_id"]))
+        if c["cargo_id"] is not None:
+            conds_m.append("e.cargo_id = %s::int")
+            params_m.append(int(c["cargo_id"]))
+        if c["hora_desde"] and c["hora_hasta"]:
+            conds_m.append("m.fecha_hora::time BETWEEN %s::time AND %s::time")
+            params_m.extend([c["hora_desde"].isoformat(), c["hora_hasta"].isoformat()])
 
-        sql_una = f"""
-            WITH conteo_diario AS (
+        # Evaluamos la regla/turno vigente del día para clasificar entrada vs salida:
+        # - Si hay >= 2 marcas: primera = entrada, última = salida.
+        # - Si hay 1 sola marca:
+        #     * Si el turno tiene hora_entrada y hora_salida definidas, comparamos la distancia en minutos
+        #       a la hora de entrada vs hora de salida del turno (con tolerancias).
+        #     * Si no hay hora de salida en el turno, una sola marca corresponde a entrada (sin salida).
+        if c["no_marco_entrada"]:
+            filtro_estado = "WHERE entrada_dt IS NULL AND salida_dt IS NOT NULL"
+            modo_res = "sin_entrada"
+            etiqueta_modo = "No marcaron entrada (sin entrada y con salida)"
+        elif c["no_marco_salida"]:
+            filtro_estado = "WHERE entrada_dt IS NOT NULL AND salida_dt IS NULL"
+            modo_res = "sin_salida"
+            etiqueta_modo = "No marcaron salida (con entrada y sin salida)"
+        elif c["marco_salida"]:
+            filtro_estado = "WHERE salida_dt IS NOT NULL"
+            modo_res = "con_salida"
+            etiqueta_modo = "Marcaron salida"
+        else:
+            filtro_estado = "WHERE entrada_dt IS NOT NULL"
+            modo_res = "con_entrada"
+            etiqueta_modo = "Marcaron entrada"
+
+        sql_es = f"""
+            WITH marcas_enriquecidas AS (
                 SELECT
                     m.fecha_hora::date AS fecha,
                     COALESCE(e.pin, m.pin_empleado) AS pin,
-                    MIN(m.fecha_hora) AS fecha_hora,
-                    MIN(COALESCE(emp.nombre, 'Sin Hacienda')) AS hacienda,
-                    MIN(COALESCE(NULLIF(TRIM(d.rol), ''), 'Sin Área')) AS area_localidad
+                    m.fecha_hora,
+                    COALESCE(emp.nombre, 'Sin Hacienda') AS hacienda,
+                    COALESCE(NULLIF(TRIM(d.rol), ''), 'Sin Área') AS area_localidad,
+                    e.departamento_id,
+                    e.cargo_id,
+                    reg.hora_entrada AS reg_hora_entrada,
+                    reg.hora_salida AS reg_hora_salida,
+                    reg.nombre_turno
                 FROM marcaciones m
                 LEFT JOIN empleados e ON e.pin = fn_resolver_empleado_pin(m.pin_empleado)
                 LEFT JOIN dispositivos d ON m.sn_dispositivo = d.sn
-                LEFT JOIN empacadoras emp ON d.empacadora_id = emp.id
+                LEFT JOIN empacadoras emp ON COALESCE(d.empacadora_id, e.empacadora_id) = emp.id
+                LEFT JOIN LATERAL (
+                    SELECT
+                        rj.hora_entrada,
+                        rj.hora_salida,
+                        tur.nombre AS nombre_turno
+                    FROM rrhh_asignaciones asig
+                    LEFT JOIN rrhh_turnos tur ON asig.turno_id = tur.id
+                    LEFT JOIN rrhh_reglas_jornada rj
+                        ON COALESCE(asig.regla_id, tur.regla_id) = rj.id
+                    WHERE e.pin IS NOT NULL
+                      AND asig.activo = TRUE
+                      AND m.fecha_hora::date >= asig.vigente_desde
+                      AND (asig.vigente_hasta IS NULL OR m.fecha_hora::date <= asig.vigente_hasta)
+                      AND (
+                          (asig.ambito = 'EMPLEADO' AND asig.pin_empleado = e.pin)
+                          OR (asig.ambito = 'CARGO' AND asig.cargo_id = e.cargo_id)
+                          OR (asig.ambito = 'DEPARTAMENTO' AND asig.departamento_id = e.departamento_id)
+                      )
+                    ORDER BY
+                        CASE asig.ambito
+                            WHEN 'EMPLEADO' THEN 1
+                            WHEN 'CARGO' THEN 2
+                            WHEN 'DEPARTAMENTO' THEN 3
+                            ELSE 9
+                        END ASC,
+                        asig.prioridad ASC,
+                        asig.id DESC
+                    LIMIT 1
+                ) reg ON TRUE
                 WHERE {" AND ".join(conds_m)}
-                GROUP BY m.fecha_hora::date, COALESCE(e.pin, m.pin_empleado)
-                HAVING COUNT(*) = 1
+            ),
+            agrupado_dia AS (
+                SELECT
+                    fecha,
+                    pin,
+                    COUNT(*) AS cant_marcas,
+                    MIN(fecha_hora) AS primera_marca,
+                    MAX(fecha_hora) AS ultima_marca,
+                    MIN(hacienda) AS hacienda,
+                    MIN(area_localidad) AS area_localidad,
+                    MAX(nombre_turno) AS turno,
+                    (ARRAY_AGG(reg_hora_entrada ORDER BY fecha_hora ASC))[1] AS h_ent_turno,
+                    (ARRAY_AGG(reg_hora_salida ORDER BY fecha_hora ASC))[1] AS h_sal_turno
+                FROM marcas_enriquecidas
+                GROUP BY fecha, pin
+            ),
+            clasificado AS (
+                SELECT
+                    fecha,
+                    pin,
+                    hacienda,
+                    area_localidad,
+                    turno,
+                    CASE
+                        WHEN cant_marcas >= 2 THEN primera_marca
+                        WHEN h_ent_turno IS NOT NULL AND h_sal_turno IS NOT NULL THEN
+                            CASE
+                                WHEN ABS(EXTRACT(EPOCH FROM (primera_marca::time - h_ent_turno)))
+                                  <= ABS(EXTRACT(EPOCH FROM (primera_marca::time - h_sal_turno)))
+                                THEN primera_marca
+                                ELSE NULL::timestamp
+                            END
+                        ELSE primera_marca
+                    END AS entrada_dt,
+                    CASE
+                        WHEN cant_marcas >= 2 THEN ultima_marca
+                        WHEN h_ent_turno IS NOT NULL AND h_sal_turno IS NOT NULL THEN
+                            CASE
+                                WHEN ABS(EXTRACT(EPOCH FROM (primera_marca::time - h_ent_turno)))
+                                   > ABS(EXTRACT(EPOCH FROM (primera_marca::time - h_sal_turno)))
+                                THEN primera_marca
+                                ELSE NULL::timestamp
+                            END
+                        ELSE NULL::timestamp
+                    END AS salida_dt
+                FROM agrupado_dia
             )
             SELECT
-                cd.pin,
+                cl.fecha,
+                cl.pin,
                 COALESCE(e.nombres, 'Desconocido / Sin Registro') AS empleado,
-                cd.hacienda,
+                cl.hacienda,
+                cl.area_localidad,
                 COALESCE(dept.nombre, 'Sin departamento') AS departamento,
                 COALESCE(cg.nombre, 'Sin cargo') AS cargo,
-                cd.area_localidad,
-                cd.fecha_hora
-            FROM conteo_diario cd
-            LEFT JOIN empleados e ON e.pin = cd.pin
+                COALESCE(cl.turno, 'Sin turno asignado') AS turno,
+                cl.entrada_dt AS entrada,
+                cl.salida_dt AS salida
+            FROM clasificado cl
+            LEFT JOIN empleados e ON e.pin = cl.pin
             LEFT JOIN departamentos dept ON e.departamento_id = dept.id
             LEFT JOIN cargos cg ON e.cargo_id = cg.id
-            ORDER BY cd.fecha_hora ASC, empleado ASC
-            LIMIT 500;
+            {filtro_estado}
+            ORDER BY cl.fecha ASC, empleado ASC;
         """
-        df = _ejecutar_select_bd(sql_una, params_m)
-        return "una_marca", f"Solo 1 marcación — entrada o salida ({f_ini} a {f_fin})", df
+        df = _ejecutar_select_bd(sql_es, params_m)
+        partes_tit = [f"{etiqueta_modo} ({f_ini} a {f_fin})"]
+        if c["hacienda_nombre"]:
+            partes_tit.append(c["hacienda_nombre"])
+        if c["departamento_nombre"]:
+            partes_tit.append(f"Depto: {c['departamento_nombre']}")
+        if c["cargo_nombre"]:
+            partes_tit.append(f"Cargo: {c['cargo_nombre']}")
+        return modo_res, " | ".join(partes_tit), df
 
-    # 3. Empleados / nómina sin fechas ni marcaciones
+    # 3. Empleados / nómina filtrados por sede, departamento, cargo o PIN
     if c["es_empleados"] or (seccion_key == "emps" and not c["fecha_desde"] and not c["pin"]):
         conds_emp = ["COALESCE(emp.activo, TRUE) = TRUE"]
         params_emp = []
-        if c["pin"]:
-            conds_emp.append("(emp.pin = %s OR COALESCE(emp.cedula, '') = %s)")
-            params_emp.extend([c["pin"], c["pin"]])
-        if c["hacienda_id"] is not None:
-            conds_emp.append(
-                "emp.pin IN (SELECT pin_empleado FROM empleado_haciendas WHERE empacadora_id = %s::int)"
-            )
-            params_emp.append(int(c["hacienda_id"]))
-        if c["area"]:
-            conds_emp.append(
-                """
-                emp.pin IN (
-                    SELECT eh_a.pin_empleado
-                    FROM empleado_haciendas eh_a
-                    WHERE UPPER(TRIM(COALESCE(eh_a.area_autorizada, ''))) = UPPER(TRIM(%s::text))
-                      AND (%s::int IS NULL OR eh_a.empacadora_id = %s::int)
-                )
-                """
-            )
-            params_emp.extend([str(c["area"]), c["hacienda_id"], c["hacienda_id"]])
+        _agregar_filtros_empleado_sql(c, conds_emp, params_emp)
 
         sql_emp = f"""
             SELECT
                 emp.pin,
                 emp.nombres AS empleado,
-                COALESCE(emp_f.nombre, eh_emp.nombre, 'Sin Hacienda') AS hacienda,
+                COALESCE(emp_f.nombre, eh_emp.nombre, emp_d.nombre, 'Sin Hacienda') AS hacienda,
+                COALESCE(NULLIF(TRIM(eh_area.area_autorizada), ''), 'Sin Área') AS area_localidad,
                 COALESCE(dept.nombre, 'Sin departamento') AS departamento,
-                COALESCE(cg.nombre, 'Sin cargo') AS cargo,
-                COALESCE(NULLIF(TRIM(eh_area.area_autorizada), ''), 'Sin Área') AS area_localidad
+                COALESCE(cg.nombre, 'Sin cargo') AS cargo
             FROM empleados emp
             LEFT JOIN departamentos dept ON emp.departamento_id = dept.id
             LEFT JOIN cargos cg ON emp.cargo_id = cg.id
+            LEFT JOIN empacadoras emp_d ON emp.empacadora_id = emp_d.id
             LEFT JOIN empacadoras emp_f ON emp_f.id = %s::int
             LEFT JOIN LATERAL (
                 SELECT e2.nombre
                 FROM empleado_haciendas eh2
                 JOIN empacadoras e2 ON eh2.empacadora_id = e2.id
                 WHERE eh2.pin_empleado = emp.pin
+                  AND (%s::int IS NULL OR eh2.empacadora_id = %s::int)
                 ORDER BY e2.nombre ASC
                 LIMIT 1
             ) eh_emp ON TRUE
@@ -353,25 +853,23 @@ def _consultar_bd_segun_pregunta(pregunta: str, seccion_key: str) -> tuple[str, 
                 FROM empleado_haciendas eh3
                 WHERE eh3.pin_empleado = emp.pin
                   AND (%s::int IS NULL OR eh3.empacadora_id = %s::int)
-                  AND (%s::text IS NULL OR UPPER(TRIM(COALESCE(eh3.area_autorizada, ''))) = UPPER(TRIM(%s::text)))
                 ORDER BY eh3.area_autorizada ASC
                 LIMIT 1
             ) eh_area ON TRUE
             WHERE {" AND ".join(conds_emp)}
-            ORDER BY emp.nombres ASC
-            LIMIT 500;
+            ORDER BY emp.nombres ASC;
         """
         params_select = [
             c["hacienda_id"],
             c["hacienda_id"],
             c["hacienda_id"],
-            c["area"],
-            c["area"],
+            c["hacienda_id"],
+            c["hacienda_id"],
         ]
         df = _ejecutar_select_bd(sql_emp, params_select + params_emp)
-        return "empleados", "Listado de empleados activos", df
+        return "empleados", "Listado de empleados", df
 
-    # 4. Marcaciones en rango de fecha / horario (incluye comedor 11:00 a 14:30) e inconsistencias
+    # 4. Marcaciones / comedor generales
     conds_marc: list[str] = []
     params_marc: list = []
 
@@ -388,73 +886,40 @@ def _consultar_bd_segun_pregunta(pregunta: str, seccion_key: str) -> tuple[str, 
         params_marc.extend([c["hora_desde"].isoformat(), c["hora_hasta"].isoformat()])
 
     if c["hacienda_id"] is not None:
-        conds_marc.append("d.empacadora_id = %s::int")
+        conds_marc.append("COALESCE(d.empacadora_id, e.empacadora_id) = %s::int")
         params_marc.append(int(c["hacienda_id"]))
 
-    if c["area"]:
-        conds_marc.append("UPPER(TRIM(COALESCE(d.rol, ''))) = UPPER(TRIM(%s::text))")
-        params_marc.append(str(c["area"]))
+    if c["departamento_id"] is not None:
+        conds_marc.append("e.departamento_id = %s::int")
+        params_marc.append(int(c["departamento_id"]))
+
+    if c["cargo_id"] is not None:
+        conds_marc.append("e.cargo_id = %s::int")
+        params_marc.append(int(c["cargo_id"]))
 
     where_sql = ("WHERE " + " AND ".join(conds_marc)) if conds_marc else ""
     modo = "comedor" if c["es_comedor"] else "marcaciones"
 
-    if modo == "comedor":
-        sql_marc = f"""
-            WITH marcas_tempranas AS (
-                SELECT
-                    m.fecha_hora::date AS fecha,
-                    COALESCE(e.pin, m.pin_empleado) AS pin,
-                    MIN(m.fecha_hora) AS fecha_hora,
-                    MIN(COALESCE(emp.nombre, 'Sin Hacienda')) AS hacienda,
-                    MIN(COALESCE(NULLIF(TRIM(d.rol), ''), 'Sin Área')) AS area_localidad
-                FROM marcaciones m
-                LEFT JOIN empleados e ON e.pin = fn_resolver_empleado_pin(m.pin_empleado)
-                LEFT JOIN dispositivos d ON m.sn_dispositivo = d.sn
-                LEFT JOIN empacadoras emp ON d.empacadora_id = emp.id
-                {where_sql}
-                GROUP BY m.fecha_hora::date, COALESCE(e.pin, m.pin_empleado)
-            )
-            SELECT
-                mt.pin,
-                COALESCE(e.nombres, 'Desconocido / Sin Registro') AS empleado,
-                mt.hacienda,
-                COALESCE(dept.nombre, 'Sin departamento') AS departamento,
-                COALESCE(cg.nombre, 'Sin cargo') AS cargo,
-                mt.area_localidad,
-                mt.fecha_hora
-            FROM marcas_tempranas mt
-            LEFT JOIN empleados e ON e.pin = mt.pin
-            LEFT JOIN departamentos dept ON e.departamento_id = dept.id
-            LEFT JOIN cargos cg ON e.cargo_id = cg.id
-            ORDER BY mt.fecha_hora ASC, empleado ASC
-            LIMIT 500;
-        """
-    else:
-        sql_marc = f"""
-            SELECT
-                COALESCE(e.pin, m.pin_empleado) AS pin,
-                COALESCE(e.nombres, 'Desconocido / Sin Registro') AS empleado,
-                COALESCE(emp.nombre, 'Sin Hacienda') AS hacienda,
-                COALESCE(dept.nombre, 'Sin departamento') AS departamento,
-                COALESCE(cg.nombre, 'Sin cargo') AS cargo,
-                COALESCE(NULLIF(TRIM(d.rol), ''), 'Sin Área') AS area_localidad,
-                m.fecha_hora
-            FROM marcaciones m
-            LEFT JOIN empleados e ON e.pin = fn_resolver_empleado_pin(m.pin_empleado)
-            LEFT JOIN departamentos dept ON e.departamento_id = dept.id
-            LEFT JOIN cargos cg ON e.cargo_id = cg.id
-            LEFT JOIN dispositivos d ON m.sn_dispositivo = d.sn
-            LEFT JOIN empacadoras emp ON d.empacadora_id = emp.id
-            {where_sql}
-            ORDER BY m.fecha_hora ASC, empleado ASC
-            LIMIT 500;
-        """
-
+    sql_marc = f"""
+        SELECT
+            m.fecha_hora::date AS fecha,
+            COALESCE(e.pin, m.pin_empleado) AS pin,
+            COALESCE(e.nombres, 'Desconocido / Sin Registro') AS empleado,
+            COALESCE(emp.nombre, 'Sin Hacienda') AS hacienda,
+            COALESCE(NULLIF(TRIM(d.rol), ''), 'Sin Área') AS area_localidad,
+            COALESCE(dept.nombre, 'Sin departamento') AS departamento,
+            COALESCE(cg.nombre, 'Sin cargo') AS cargo,
+            m.fecha_hora
+        FROM marcaciones m
+        LEFT JOIN empleados e ON e.pin = fn_resolver_empleado_pin(m.pin_empleado)
+        LEFT JOIN departamentos dept ON e.departamento_id = dept.id
+        LEFT JOIN cargos cg ON e.cargo_id = cg.id
+        LEFT JOIN dispositivos d ON m.sn_dispositivo = d.sn
+        LEFT JOIN empacadoras emp ON COALESCE(d.empacadora_id, e.empacadora_id) = emp.id
+        {where_sql}
+        ORDER BY m.fecha_hora ASC, empleado ASC;
+    """
     df = _ejecutar_select_bd(sql_marc, params_marc)
-
-    if c["es_inconsistencia"] and not df.empty:
-        conteos = df.groupby(["pin", df["fecha_hora"].astype(str).str[:10]])["fecha_hora"].transform("count")
-        df = df[(conteos % 2 != 0) | (df["empleado"] == "Desconocido / Sin Registro")].copy()
 
     rango_txt = f"{f_ini} a {f_fin}" if (c["fecha_desde"] or not c["pin"]) else "Todas las fechas"
     franja_txt = (
@@ -464,40 +929,63 @@ def _consultar_bd_segun_pregunta(pregunta: str, seccion_key: str) -> tuple[str, 
     )
     pin_txt = f" | PIN {c['pin']}" if c["pin"] else ""
     hac_txt = f" | {c['hacienda_nombre']}" if c["hacienda_nombre"] else ""
+    depto_txt = f" | Depto: {c['departamento_nombre']}" if c["departamento_nombre"] else ""
+    cargo_txt = f" | Cargo: {c['cargo_nombre']}" if c["cargo_nombre"] else ""
 
-    return modo, f"Marcaciones ({rango_txt}{franja_txt}{pin_txt}{hac_txt})", df
+    return modo, f"Marcaciones ({rango_txt}{franja_txt}{pin_txt}{hac_txt}{depto_txt}{cargo_txt})", df
 
 
 def _preparar_tabla_resultado(modo: str, df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Devuelve (df_formateado, column_config) con 1 fila por registro y columnas clave."""
+    """Devuelve (df_formateado, column_config) completo sin recortes artificiales."""
     if df is None or df.empty:
         return pd.DataFrame(), {}
 
     tabla = df.copy()
-    if "fecha_hora" in tabla.columns:
-        fh = pd.to_datetime(tabla["fecha_hora"], errors="coerce")
-        tabla["fecha_hora"] = fh.dt.strftime("%Y-%m-%d %H:%M:%S").fillna(tabla["fecha_hora"].astype(str))
+    for col_fh in ("fecha_hora", "entrada", "salida"):
+        if col_fh in tabla.columns:
+            fh = pd.to_datetime(tabla[col_fh], errors="coerce")
+            tabla[col_fh] = fh.dt.strftime("%Y-%m-%d %H:%M:%S").where(fh.notna(), "")
 
-    if modo in ("faltas", "empleados"):
+    if "fecha" in tabla.columns:
+        f_dt = pd.to_datetime(tabla["fecha"], errors="coerce")
+        tabla["fecha"] = f_dt.dt.strftime("%Y-%m-%d").fillna(tabla["fecha"].astype(str))
+
+    if modo == "faltas":
         cols = [
             c
-            for c in ["pin", "empleado", "hacienda", "departamento", "cargo", "area_localidad"]
+            for c in ["fecha", "pin", "empleado", "hacienda", "area_localidad", "departamento", "cargo", "turno"]
+            if c in tabla.columns
+        ]
+    elif modo in ("sin_salida", "sin_entrada", "con_salida", "con_entrada"):
+        cols = [
+            c
+            for c in ["fecha", "pin", "empleado", "hacienda", "area_localidad", "departamento", "cargo", "turno", "entrada", "salida"]
+            if c in tabla.columns
+        ]
+    elif modo == "empleados":
+        cols = [
+            c
+            for c in ["pin", "empleado", "hacienda", "area_localidad", "departamento", "cargo"]
             if c in tabla.columns
         ]
     else:
         cols = [
             c
-            for c in ["pin", "empleado", "hacienda", "departamento", "cargo", "area_localidad", "fecha_hora"]
+            for c in ["fecha", "pin", "empleado", "hacienda", "area_localidad", "departamento", "cargo", "fecha_hora"]
             if c in tabla.columns
         ]
 
     col_cfg = {
+        "fecha": "Fecha",
         "pin": "PIN / Cédula",
         "empleado": "Colaborador",
         "hacienda": "Hacienda",
+        "area_localidad": "Área / Localidad",
         "departamento": "Departamento",
         "cargo": "Cargo",
-        "area_localidad": "Área / Localidad",
+        "turno": "Turno / Regla",
+        "entrada": "Entrada",
+        "salida": "Salida",
         "fecha_hora": "Fecha y Hora",
     }
     return tabla[cols], {k: v for k, v in col_cfg.items() if k in cols}
@@ -513,8 +1001,10 @@ def _obtener_cliente_ollama(base_url: str, timeout_sec: float) -> ollama.Client:
 
 def _obtener_sintesis_ia(pregunta: str, titulo_consulta: str, df_bd: pd.DataFrame) -> str | None:
     """Genera síntesis breve con Ollama solo cuando se solicita explícitamente."""
-    texto_low = (pregunta or "").lower()
-    pide_redaccion_ia = any(k in texto_low for k in ("analiza", "resumen", "resume", "explica", "por que", "por qué"))
+    texto_low = _normalizar_texto(pregunta)
+    pide_redaccion_ia = any(
+        k in texto_low for k in ("analiza", "resumen", "resume", "explica", "por que", "sintesis")
+    )
     if not pide_redaccion_ia or df_bd is None or df_bd.empty:
         return None
 
@@ -522,7 +1012,7 @@ def _obtener_sintesis_ia(pregunta: str, titulo_consulta: str, df_bd: pd.DataFram
     modelo = str(getattr(settings, "OLLAMA_MODEL", "") or "qwen2.5:3b").strip()
     timeout_sec = min(45.0, max(15.0, float(getattr(settings, "OLLAMA_TIMEOUT_SEC", 45) or 45)))
 
-    muestra = df_bd.head(20).to_csv(index=False)
+    muestra = df_bd.head(25).to_csv(index=False)
     try:
         client = _obtener_cliente_ollama(base_url, timeout_sec)
         response = client.chat(
@@ -556,13 +1046,13 @@ def render_asistente_ollama(
     df_actual: pd.DataFrame | None = None,
     filtros_activos: dict | None = None,
 ):
-    """Renderiza el asistente local optimizado para consultas rápidas sobre PostgreSQL."""
+    """Renderiza el asistente en una sola línea sobre PostgreSQL sin recortar resultados."""
     del df_actual, filtros_activos
 
     st.markdown("---")
     st.caption(
-        f"Asistente rápido PostgreSQL + Ollama ({settings.OLLAMA_MODEL}) — "
-        "Listados directos (rango, faltas, 1 marca, comedor 11:00–14:30) y síntesis IA"
+        f"Consulta directa en una línea a PostgreSQL + IA ({settings.OLLAMA_MODEL}) — "
+        "Faltas, entrada, salida, sin entrada, sin salida, turnos y períodos"
     )
 
     if not settings.OLLAMA_ENABLED:
@@ -576,14 +1066,14 @@ def render_asistente_ollama(
         c_inp, c_btn = st.columns([4.5, 1.3])
         with c_inp:
             st.text_input(
-                "Pregunta directa a PostgreSQL:",
-                placeholder="Ej: quienes marcaron en comedor de 11:00 a 14:30 ayer / quienes no marcaron / solo 1 vez",
+                "Consulta en una sola línea:",
+                placeholder="Ej: listame empleados que no marcaron salida en divino nino del 1 al 15 de noviembre 2026",
                 label_visibility="collapsed",
                 key=q_key,
             )
         with c_btn:
             enviado = st.form_submit_button(
-                "Preguntar a IA",
+                "Consultar",
                 type="primary",
                 use_container_width=True,
             )
@@ -636,8 +1126,8 @@ def render_asistente_ollama(
 
     excel_buf, excel_name = generar_excel_reporte_df(
         df_tabla,
-        nombre_base=f"Consulta_IA_{modo_bd}_{date.today().isoformat()}",
-        titulo_hoja="Consulta_IA",
+        nombre_base=f"Consulta_RRHH_{modo_bd}_{date.today().isoformat()}",
+        titulo_hoja="Consulta_RRHH",
         column_labels=col_cfg,
     )
     st.download_button(

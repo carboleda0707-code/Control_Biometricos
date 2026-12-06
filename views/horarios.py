@@ -41,6 +41,11 @@ def _run_query(sql: str, params=None, fetch: bool = False):
         conn.close()
 
 
+def _es_codigo_duplicado(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "23505" in msg or "rrhh_horarios_codigo_key" in msg or "duplicate key" in msg
+
+
 def calcular_horas_dia_horario(h_ent: time, h_sal: time, rec_min: int, desc_rec: bool) -> float:
     """Calcula horas netas diarias de un horario descontando receso si aplica."""
     cruza = h_sal <= h_ent
@@ -193,48 +198,58 @@ def render_horarios():
             else:
                 cruza = h_sal <= h_ent
                 dias_csv = ",".join(dias_seleccionados)
-                if edit_hid is not None:
-                    _run_query(
-                        """
-                        UPDATE rrhh_horarios
-                        SET codigo = %s, nombre = %s, hora_entrada = %s, hora_salida = %s,
-                            cruza_medianoche = %s, receso_minutos = %s, descontar_receso = %s, dias_semana = %s
-                        WHERE id = %s;
-                        """,
-                        (
-                            cod_h.strip().upper(),
-                            nom_h.strip(),
-                            h_ent,
-                            h_sal,
-                            cruza,
-                            int(rec_min),
-                            bool(desc_rec),
-                            dias_csv,
-                            int(edit_hid),
-                        ),
-                    )
-                    st.session_state.rrhh_edit_horario_id = None
-                else:
-                    _run_query(
-                        """
-                        INSERT INTO rrhh_horarios
-                            (codigo, nombre, hora_entrada, hora_salida, cruza_medianoche, receso_minutos, descontar_receso, dias_semana)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
-                        """,
-                        (
-                            cod_h.strip().upper(),
-                            nom_h.strip(),
-                            h_ent,
-                            h_sal,
-                            cruza,
-                            int(rec_min),
-                            bool(desc_rec),
-                            dias_csv,
-                        ),
-                    )
-                st.session_state.rrhh_horario_form_loaded_id = None
-                st.success("Horario guardado correctamente.")
-                st.rerun()
+                cod_limpio = cod_h.strip().upper()
+                try:
+                    if edit_hid is not None:
+                        _run_query(
+                            """
+                            UPDATE rrhh_horarios
+                            SET codigo = %s, nombre = %s, hora_entrada = %s, hora_salida = %s,
+                                cruza_medianoche = %s, receso_minutos = %s, descontar_receso = %s, dias_semana = %s
+                            WHERE id = %s;
+                            """,
+                            (
+                                cod_limpio,
+                                nom_h.strip(),
+                                h_ent,
+                                h_sal,
+                                cruza,
+                                int(rec_min),
+                                bool(desc_rec),
+                                dias_csv,
+                                int(edit_hid),
+                            ),
+                        )
+                        st.session_state.rrhh_edit_horario_id = None
+                    else:
+                        _run_query(
+                            """
+                            INSERT INTO rrhh_horarios
+                                (codigo, nombre, hora_entrada, hora_salida, cruza_medianoche, receso_minutos, descontar_receso, dias_semana)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s);
+                            """,
+                            (
+                                cod_limpio,
+                                nom_h.strip(),
+                                h_ent,
+                                h_sal,
+                                cruza,
+                                int(rec_min),
+                                bool(desc_rec),
+                                dias_csv,
+                            ),
+                        )
+                    st.session_state.rrhh_horario_form_loaded_id = None
+                    st.success("Horario guardado correctamente.")
+                    st.rerun()
+                except Exception as exc:
+                    if _es_codigo_duplicado(exc):
+                        st.error(
+                            f"Ya existe un horario con el código '{cod_limpio}'. "
+                            "Usa otro código o edita el horario existente desde el listado inferior."
+                        )
+                    else:
+                        raise
 
         if edit_hid is not None and b_cancel_h.button("Cancelar edición", key="btn_cancel_horario"):
             st.session_state.rrhh_edit_horario_id = None

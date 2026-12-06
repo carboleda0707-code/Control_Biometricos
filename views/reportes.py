@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 from datetime import date
 from io import BytesIO
 import math
@@ -6,6 +7,7 @@ import streamlit as st
 from services.asistente_ollama import render_asistente_ollama
 from excel_engine import generar_excel_reporte_df
 from db import get_conn
+from reporterrhh import render as render_reporte_rrhh
 
 PAGE_SIZE = 20
 MAX_DIAS_RANGO = 31
@@ -19,6 +21,7 @@ ETIQUETAS_UNIVERSALES = {
     "VISUALIZAR": "Visualizar",
     "VISTA": "Vista",
     "CONSOLIDADO": "Consolidado",
+    "TAB_RRHH": "Reporte RRHH",
     "BTN_DL_EMPLEADOS": "Descargar Excel",
     "BTN_DL_MARCACIONES": "Descargar Excel",
     "BTN_DL_CONSOLIDADO": "Descargar Excel",
@@ -29,6 +32,10 @@ ETIQUETAS_UNIVERSALES = {
     "INCONSISTENCIA_MARCA_UNICA": "Inconsistencia",
     "SUGERENCIA_RANGO_MES": "Se sugiere periodos semanales, quincenales y mensuales siempre que no pase de un mes",
     "WARN_LIMITE_RANGO_MES": "El rango supera un mes (máximo 31 días). Reduzca las fechas a un período semanal, quincenal o mensual.",
+    "SIN_RESULTADOS_EMPLEADOS": "No se encontraron empleados para los filtros seleccionados.",
+    "SIN_RESULTADOS_MARCACIONES": "No se encontraron marcaciones para los filtros y fechas seleccionados.",
+    "SIN_RESULTADOS_CONSOLIDADO": "No se encontraron registros consolidados para los filtros y fechas seleccionados.",
+    "SIN_RESULTADOS_INCIDENCIAS": "No se encontraron inconsistencias ni ausencias para los filtros y fechas seleccionados.",
 }
 
 
@@ -836,9 +843,14 @@ def _construir_sql_empleados(
         conds.append("UPPER(COALESCE(dept.nombre, '')) = UPPER(%s::text)")
         params.append(str(departamento))
 
-    if cedula_pin:
-        conds.append("(emp.pin ILIKE %s::text OR COALESCE(emp.cedula, '') ILIKE %s::text)")
-        termino = f"%{cedula_pin}%"
+    if cedula_pin and cedula_pin.strip():
+        termino = f"%{cedula_pin.strip()}%"
+        conds.append("""
+            (
+                TRIM(COALESCE(emp.pin, '')) ILIKE %s::text
+                OR TRIM(COALESCE(emp.cedula, '')) ILIKE %s::text
+            )
+        """)
         params.extend([termino, termino])
 
     if conds:
@@ -937,10 +949,17 @@ def _construir_sql_marcaciones(
             """)
             params.extend([str(area_filtro), str(area_filtro)])
 
-    if cedula_pin:
-        conds.append("(m.pin_empleado ILIKE %s::text OR COALESCE(e.cedula, '') ILIKE %s::text)")
-        termino = f"%{cedula_pin}%"
-        params.extend([termino, termino])
+    if cedula_pin and cedula_pin.strip():
+        termino = f"%{cedula_pin.strip()}%"
+        conds.append("""
+            (
+                TRIM(COALESCE(m.pin_empleado, '')) ILIKE %s::text
+                OR TRIM(COALESCE(e.pin, '')) ILIKE %s::text
+                OR TRIM(COALESCE(e.cedula, '')) ILIKE %s::text
+                OR TRIM(COALESCE(fn_resolver_empleado_pin(m.pin_empleado), '')) ILIKE %s::text
+            )
+        """)
+        params.extend([termino, termino, termino, termino])
 
     if departamento and departamento != todos_deptos_label:
         conds.append("UPPER(COALESCE(dept.nombre, '')) = UPPER(%s::text)")
@@ -1247,11 +1266,12 @@ def render():
     warn_limite_rango_lbl = _lbl(lbls, "WARN_LIMITE_RANGO_MES")
     inconsistencia_marca_lbl = _lbl(lbls, "INCONSISTENCIA_MARCA_UNICA")
 
-    tab_rep_emps, tab_rep_marc, tab_rep_cons, tab_rep_inc = st.tabs([
+    tab_rep_emps, tab_rep_marc, tab_rep_cons, tab_rep_inc, tab_rep_rrhh = st.tabs([
         _lbl(lbls, "TAB_EMPLEADOS"),
         _lbl(lbls, "TAB_MARCACIONES"),
         _lbl(lbls, "TAB_CONSOLIDADO"),
         _lbl(lbls, "TAB_INCONSISTENCIAS"),
+        _lbl(lbls, "TAB_RRHH"),
     ])
 
     # --------------------------------------------------------------------------
@@ -1310,6 +1330,8 @@ def render():
                 "cedula_pin": busqueda_cedula.strip(),
             }
             if "rep_emp_applied" not in st.session_state or btn_buscar_emp:
+                if btn_buscar_emp:
+                    _consultar_df_cacheado.clear()
                 st.session_state["rep_emp_applied"] = filtros_actuales_emps
                 st.session_state["rep_emp_page"] = 1
 
@@ -1354,7 +1376,7 @@ def render():
                     label_total=_lbl(lbls, "TOTAL_EMPLEADOS"),
                 )
             else:
-                st.caption(_lbl(lbls, "SIN_RESULTADOS_EMPLEADOS"))
+                st.info(_lbl(lbls, "SIN_RESULTADOS_EMPLEADOS"))
 
     # --------------------------------------------------------------------------
     # PESTAÑA 2: MARCACIONES (ORDEN ASCENDENTE + ENTRADA / SALIDA DEL DÍA)
@@ -1408,6 +1430,8 @@ def render():
                 "cedula_pin": filtro_cedula_marc.strip(),
             }
             if "rep_marc_applied" not in st.session_state or btn_buscar_marc:
+                if btn_buscar_marc:
+                    _consultar_df_cacheado.clear()
                 st.session_state["rep_marc_applied"] = filtros_actuales_marc
                 st.session_state["rep_marc_page"] = 1
 
@@ -1462,7 +1486,7 @@ def render():
                         sugerencia_rango=sugerencia_rango_lbl,
                     )
                 else:
-                    st.caption(_lbl(lbls, "SIN_RESULTADOS_MARCACIONES"))
+                    st.info(_lbl(lbls, "SIN_RESULTADOS_MARCACIONES"))
 
     # --------------------------------------------------------------------------
     # PESTAÑA 3: CONSOLIDADO POR EMPLEADO (ENTRADA, SALIDA Y TOTAL HORAS)
@@ -1516,6 +1540,8 @@ def render():
                 "cedula_pin": filtro_cedula_c.strip(),
             }
             if "rep_cons_applied" not in st.session_state or btn_buscar_cons:
+                if btn_buscar_cons:
+                    _consultar_df_cacheado.clear()
                 st.session_state["rep_cons_applied"] = filtros_actuales_cons
                 st.session_state["rep_cons_page"] = 1
 
@@ -1585,7 +1611,7 @@ def render():
                         sugerencia_rango=sugerencia_rango_lbl,
                     )
                 else:
-                    st.caption(_lbl(lbls, "SIN_RESULTADOS_CONSOLIDADO"))
+                    st.info(_lbl(lbls, "SIN_RESULTADOS_CONSOLIDADO"))
 
     # --------------------------------------------------------------------------
     # PESTAÑA 4: INCONSISTENCIAS, MARCACIONES SIN REGISTRO Y AUSENCIAS
@@ -1647,6 +1673,8 @@ def render():
                 "area_biometrico": sel_area_i,
             }
             if "rep_inc_applied" not in st.session_state or btn_buscar_inc:
+                if btn_buscar_inc:
+                    _consultar_df_cacheado.clear()
                 st.session_state["rep_inc_applied"] = filtros_actuales_inc
                 st.session_state["rep_inc_page"] = 1
 
@@ -1681,7 +1709,7 @@ def render():
                     df_inc = _consultar_df_cacheado(sql_inc, tuple(params_inc))
 
                 if df_inc.empty:
-                    st.caption(_lbl(lbls, "SIN_RESULTADOS_INCIDENCIAS"))
+                    st.info(_lbl(lbls, "SIN_RESULTADOS_INCIDENCIAS"))
                 else:
                     cols_inc_cfg = {
                         "fecha": _lbl(lbls, "COL_FECHA"),
@@ -1722,3 +1750,9 @@ def render():
             df_inc,
             filtros_activos=filtros_inc,
         )
+
+    # --------------------------------------------------------------------------
+    # PESTAÑA 5: REPORTE RRHH (TURNO / REGLA VIGENTE)
+    # --------------------------------------------------------------------------
+    with tab_rep_rrhh:
+        render_reporte_rrhh()
