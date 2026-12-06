@@ -410,18 +410,71 @@ tr:last-child td {
 }
 
 /* ==========================================================================
-   VISTA EMPLEADOS (STREAMLIT) - TIPOGRAFÍA CLÁSICA, FRANJA CENTRADA Y FILAS COMPACTAS
+   TIPOGRAFÍA MODERNA, BARRA DE FILTROS COMPACTA EN UNA LÍNEA Y TABLAS
    ========================================================================== */
+
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
 .stApp,
 .stApp .main,
 .stApp .block-container {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif !important;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif !important;
 }
 
 .block-container {
-  padding-top: 0.55rem !important;
-  padding-bottom: 0.45rem !important;
+  padding-top: 0.65rem !important;
+  padding-bottom: 0.65rem !important;
+  max-width: 98% !important;
+}
+
+.rep-toolbar-spacer {
+  height: 1.18rem;
+}
+
+div[data-testid="stVerticalBlock"] > div:has(div[data-testid="stSelectbox"]) label,
+div[data-testid="stVerticalBlock"] > div:has(div[data-testid="stTextInput"]) label,
+div[data-testid="stVerticalBlock"] > div:has(div[data-testid="stDateInput"]) label {
+  font-size: 0.7rem !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.03em !important;
+  text-transform: uppercase !important;
+  color: #475569 !important;
+  margin-bottom: 0.16rem !important;
+}
+
+div[data-baseweb="select"] > div,
+div[data-baseweb="input"] > div {
+  min-height: 35px !important;
+  height: 35px !important;
+  font-size: 0.82rem !important;
+  border-radius: 7px !important;
+}
+
+div[data-baseweb="select"] span {
+  font-size: 0.82rem !important;
+  line-height: 1.2 !important;
+}
+
+button[kind="primary"],
+button[data-testid="baseButton-primary"] {
+  min-height: 35px !important;
+  height: 35px !important;
+  padding: 0 0.8rem !important;
+  font-size: 0.8rem !important;
+  font-weight: 600 !important;
+  border-radius: 7px !important;
+  white-space: nowrap !important;
+}
+
+div[data-testid="stDataFrame"] {
+  font-size: 0.8rem !important;
+}
+
+@media (max-width: 768px) {
+  .rep-toolbar-spacer {
+    display: none !important;
+    height: 0 !important;
+  }
 }
 
 .bc-emp-title {
