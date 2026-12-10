@@ -493,13 +493,40 @@ def _construir_sql_rrhh(
                 ) d_area ON TRUE
                 LEFT JOIN LATERAL (
                     SELECT
-                        rj.hora_entrada,
-                        rj.hora_salida,
+                        hor.hora_entrada,
+                        hor.hora_salida,
                         tur.nombre AS nombre_turno
                     FROM rrhh_asignaciones asig
                     LEFT JOIN rrhh_turnos tur ON asig.turno_id = tur.id
                     LEFT JOIN rrhh_reglas_jornada rj
                         ON COALESCE(asig.regla_id, tur.regla_id) = rj.id
+                    LEFT JOIN LATERAL (
+                        SELECT h.hora_entrada, h.hora_salida
+                        FROM rrhh_horarios h
+                        WHERE h.activo = TRUE
+                          AND (
+                              (asig.horario_id IS NOT NULL AND h.id = asig.horario_id)
+                              OR (
+                                  asig.horario_id IS NULL
+                                  AND tur.id IS NOT NULL
+                                  AND EXISTS (
+                                      SELECT 1
+                                      FROM rrhh_turno_horarios th
+                                      WHERE th.turno_id = tur.id
+                                        AND th.horario_id = h.id
+                                  )
+                              )
+                          )
+                        ORDER BY
+                            CASE
+                                WHEN h.dias_semana IS NOT NULL
+                                 AND EXTRACT(ISODOW FROM f.fecha)::int::text = ANY(string_to_array(h.dias_semana, ','))
+                                THEN 0
+                                ELSE 1
+                            END ASC,
+                            h.id ASC
+                        LIMIT 1
+                    ) hor ON TRUE
                     WHERE asig.activo = TRUE
                       AND f.fecha >= asig.vigente_desde
                       AND (asig.vigente_hasta IS NULL OR f.fecha <= asig.vigente_hasta)
@@ -662,13 +689,40 @@ def _construir_sql_rrhh(
             LEFT JOIN empacadoras emp ON COALESCE(d.empacadora_id, e.empacadora_id) = emp.id
             LEFT JOIN LATERAL (
                 SELECT
-                    rj.hora_entrada,
-                    rj.hora_salida,
+                    hor.hora_entrada,
+                    hor.hora_salida,
                     tur.nombre AS nombre_turno
                 FROM rrhh_asignaciones asig
                 LEFT JOIN rrhh_turnos tur ON asig.turno_id = tur.id
                 LEFT JOIN rrhh_reglas_jornada rj
                     ON COALESCE(asig.regla_id, tur.regla_id) = rj.id
+                LEFT JOIN LATERAL (
+                    SELECT h.hora_entrada, h.hora_salida
+                    FROM rrhh_horarios h
+                    WHERE h.activo = TRUE
+                      AND (
+                          (asig.horario_id IS NOT NULL AND h.id = asig.horario_id)
+                          OR (
+                              asig.horario_id IS NULL
+                              AND tur.id IS NOT NULL
+                              AND EXISTS (
+                                  SELECT 1
+                                  FROM rrhh_turno_horarios th
+                                  WHERE th.turno_id = tur.id
+                                    AND th.horario_id = h.id
+                              )
+                          )
+                      )
+                    ORDER BY
+                        CASE
+                            WHEN h.dias_semana IS NOT NULL
+                             AND EXTRACT(ISODOW FROM m.fecha_hora::date)::int::text = ANY(string_to_array(h.dias_semana, ','))
+                            THEN 0
+                            ELSE 1
+                        END ASC,
+                        h.id ASC
+                    LIMIT 1
+                ) hor ON TRUE
                 WHERE e.pin IS NOT NULL
                   AND asig.activo = TRUE
                   AND m.fecha_hora::date >= asig.vigente_desde
@@ -836,13 +890,17 @@ def render() -> None:
         "cedula_pin": filtro_cedula.strip(),
     }
 
-    if "rrhh_m_applied" not in st.session_state or btn_buscar:
-        if btn_buscar:
-            _consultar_df_cacheado.clear()
+    if btn_buscar:
+        _consultar_df_cacheado.clear()
         st.session_state["rrhh_m_applied"] = filtros_actuales
         st.session_state["rrhh_m_page"] = 1
+        st.session_state["rrhh_m_ejecutado"] = True
 
-    aplicados = st.session_state["rrhh_m_applied"]
+    if not st.session_state.get("rrhh_m_ejecutado"):
+        st.caption("Seleccione los filtros y pulse **Buscar** para generar el reporte de RR. HH.")
+        return
+
+    aplicados = st.session_state.get("rrhh_m_applied", filtros_actuales)
 
     if aplicados["desde"] > aplicados["hasta"]:
         st.warning("La fecha 'Desde' no puede ser mayor que la fecha 'Hasta'.")

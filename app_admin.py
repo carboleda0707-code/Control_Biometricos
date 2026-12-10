@@ -481,6 +481,14 @@ def _render_respaldos_y_restauracion() -> None:
         st.caption("Sin respaldos válidos generados todavía.")
 
 
+def _limpiar_estado_transitorio_empleados() -> None:
+    """Limpia estados temporales al salir de Gestión de Empleados para evitar residuos visuales."""
+    st.session_state.emp_modo_vista = "listado"
+    st.session_state.emp_editar_pin = None
+    for clave in ("emp_flash_ok", "emp_flash_warn", "emp_flash_err"):
+        st.session_state.pop(clave, None)
+
+
 bootstrap_db()
 iniciar_worker_respaldo()
 
@@ -488,6 +496,9 @@ menu = render_menu_lateral(
     page_title=page_title,
     base_dir=base_dir_cfg,
 )
+
+if menu != "Gestión de Empleados":
+    _limpiar_estado_transitorio_empleados()
 
 banner_img_cfg = _leer_cfg("BANNER_IMG", "") or _leer_cfg("BANNER_IMG_URL", "")
 banner_url = _resolver_url_fondo(banner_img_cfg, base_dir_cfg)
@@ -518,29 +529,32 @@ if banner_url or banner_titulo or banner_sub or banner_s1 or banner_s2 or banner
         unsafe_allow_html=True,
     )
 
-if menu == "Dashboard General":
-    dashboard.render(base_dir=base_dir_cfg)
+contenedor_vista = st.empty()
 
-elif menu == "Mantenimiento de Compañías":
-    companias.render()
+with contenedor_vista.container():
+    if menu == "Dashboard General":
+        dashboard.render(base_dir=base_dir_cfg)
 
-elif menu == "Gestión de Sucursales":
-    sucursales.render()
+    elif menu == "Mantenimiento de Compañías":
+        companias.render()
 
-elif menu == "Áreas y Departamentos":
-    areas.render()
+    elif menu == "Gestión de Sucursales":
+        sucursales.render()
 
-elif menu == "Gestión de Empleados":
-    empleados.render()
+    elif menu == "Áreas y Departamentos":
+        areas.render()
 
-elif menu == "RR. HH., Horarios y Turnos":
-    rrhh.render()
+    elif menu == "Gestión de Empleados":
+        empleados.render()
 
-elif menu == "Dispositivos Biométricos":
-    dispositivos.render()
+    elif menu == "RR. HH., Horarios y Turnos":
+        rrhh.render()
 
-elif menu == "Reportes y Auditoría":
-    reportes.render()
+    elif menu == "Dispositivos Biométricos":
+        dispositivos.render()
 
-elif menu == "Copia de Seguridad / Restaurar":
-    _render_respaldos_y_restauracion()
+    elif menu == "Reportes y Auditoría":
+        reportes.render()
+
+    elif menu == "Copia de Seguridad / Restaurar":
+        _render_respaldos_y_restauracion()

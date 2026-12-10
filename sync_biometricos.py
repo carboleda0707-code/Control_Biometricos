@@ -17,15 +17,11 @@ for _p in (str(_RAIZ_SYNC), str(_VIEWS_DIR)):
 from db import get_conn
 
 try:
-    from views.empleados_servicios import (
-        obtener_columnas_tabla,
-        resolver_pin_unico_en_candidatos,
-    )
+    from views.empleados_db import obtener_columnas_tabla
+    from views.empleados_pin_validaciones import resolver_pin_unico_en_candidatos
 except ImportError:
-    from empleados_servicios import (  # type: ignore[import-not-found]
-        obtener_columnas_tabla,
-        resolver_pin_unico_en_candidatos,
-    )
+    from empleados_db import obtener_columnas_tabla  # type: ignore[import-not-found]
+    from empleados_pin_validaciones import resolver_pin_unico_en_candidatos  # type: ignore[import-not-found]
 
 
 def normalizar_pin(pin_raw: str) -> str:
