@@ -45,6 +45,21 @@ except ImportError:
     repartir_plantillas_empleado_a_permitidos = None  # type: ignore[assignment]
 
 
+def _limpiar_caches_listado_y_filtros() -> None:
+    try:
+        from views.empleados import (
+            _cargar_deptos_filtro,
+            _cargar_sucursales_activas,
+            _consultar_listado_empleados_cached,
+        )
+
+        _consultar_listado_empleados_cached.clear()
+        _cargar_sucursales_activas.clear()
+        _cargar_deptos_filtro.clear()
+    except Exception:
+        pass
+
+
 def _repartir_plantillas_si_aplica(pin_empleado: str, activo: bool) -> str:
     if not activo or not repartir_plantillas_empleado_a_permitidos:
         return ""
@@ -145,7 +160,7 @@ def _render_selector_areas_derecha_foto(
         area_ref = asignaciones[0][1]
         df_devs = get_biometricos_area(int(asignaciones[0][0]), area_ref)
         if not df_devs.empty:
-            devs_txt = ", ".join(f"{r['nombre']} ({r['sn']})" for _, r in df_devs.iterrows())
+            devs_txt = ", ".join(f"{r['nombre']} ({r['sn']})" for r in df_devs.to_dict(orient="records"))
             st.caption(f"Biométricos en **{area_ref}**: {devs_txt}")
 
     return asignaciones
@@ -169,11 +184,18 @@ def render_crear(
         "SELECT id, empacadora_id, nombre FROM departamentos WHERE activo = TRUE ORDER BY nombre ASC;",
         fetch=True,
     )
-    mapa_suc = {f"[{r['codigo']}] {r['nombre']} ({r['compania']})": int(r["id"]) for _, r in df_sucursales.iterrows()}
+    mapa_suc = {
+        f"[{r['codigo']}] {r['nombre']} ({r['compania']})": int(r["id"])
+        for r in df_sucursales.to_dict(orient="records")
+    }
     labels_suc = list(mapa_suc.keys())
     todas_suc_ids = list(mapa_suc.values())
 
-    e_suc_base_label = st.selectbox("Sucursal Principal (Procedencia del Colaborador) *", labels_suc, key="crear_emp_hac_base")
+    e_suc_base_label = st.selectbox(
+        "Sucursal Principal (Procedencia del Colaborador) *",
+        labels_suc,
+        key="crear_emp_hac_base",
+    )
     suc_base_id = mapa_suc[e_suc_base_label]
 
     deptos_suc = (
@@ -185,16 +207,25 @@ def render_crear(
         st.warning("Esta sucursal aún no tiene Departamentos registrados. Créelos primero en su respectivo módulo.")
         return
 
-    mapa_dep = {r["nombre"]: int(r["id"]) for _, r in deptos_suc.iterrows()}
+    mapa_dep = {r["nombre"]: int(r["id"]) for r in deptos_suc.to_dict(orient="records")}
     labels_dep = list(mapa_dep.keys())
     cargos_lista = df_cargos["nombre"].dropna().astype(str).tolist() if not df_cargos.empty else []
     _, _, mapa_cargo_id = construir_mapas_cargos(df_cargos)
 
     c_p1, c_p2 = st.columns(2)
     with c_p1:
-        e_cedula_pin = st.text_input("Cédula / PIN en los Relojes *", max_chars=13, placeholder="Ej: 0912345678", key="c_pin")
+        e_cedula_pin = st.text_input(
+            "Cédula / PIN en los Relojes *",
+            max_chars=13,
+            placeholder="Ej: 0912345678",
+            key="c_pin",
+        )
     with c_p2:
-        e_nombres = st.text_input("Apellidos y Nombres *", placeholder="Ej: Zambrano Vera Carlos", key="c_nom")
+        e_nombres = st.text_input(
+            "Apellidos y Nombres *",
+            placeholder="Ej: Zambrano Vera Carlos",
+            key="c_nom",
+        )
 
     pin_preview = limpiar_pin_raw(e_cedula_pin)
     if pin_preview:
@@ -208,7 +239,11 @@ def render_crear(
     with c_d1:
         e_dep_label = st.selectbox("Departamento *", labels_dep, key="c_dep")
     with c_d2:
-        e_cargo_val = st.selectbox("Cargo *", cargos_lista, key="c_cargo_sel") if cargos_lista else st.text_input("Cargo *", key="c_cargo_txt")
+        e_cargo_val = (
+            st.selectbox("Cargo *", cargos_lista, key="c_cargo_sel")
+            if cargos_lista
+            else st.text_input("Cargo *", key="c_cargo_txt")
+        )
     with c_d3:
         e_fecha_contrato = st.date_input("Fecha de Contratación *", value=date.today(), key="c_fecha_contrato")
         if col_fecha_ing_emp and col_fecha_ing_emp != col_fecha_emp:
@@ -222,9 +257,18 @@ def render_crear(
     st.markdown("#### Foto y Áreas Autorizadas")
     col_foto_c, col_area_c = st.columns([1.25, 1.75], vertical_alignment="top")
     with col_foto_c:
-        c_foto_file = st.file_uploader("Foto del Colaborador (JPG / PNG / WEBP)", type=["jpg", "jpeg", "png", "webp"], key="c_foto_file")
+        c_foto_file = st.file_uploader(
+            "Foto del Colaborador (JPG / PNG / WEBP)",
+            type=["jpg", "jpeg", "png", "webp"],
+            key="c_foto_file",
+        )
     with col_area_c:
-        asignaciones_crear = _render_selector_areas_derecha_foto(suc_base_id, e_suc_base_label, todas_suc_ids, "c")
+        asignaciones_crear = _render_selector_areas_derecha_foto(
+            suc_base_id,
+            e_suc_base_label,
+            todas_suc_ids,
+            "c",
+        )
 
     st.divider()
     if st.button("Guardar Empleado y Áreas", type="primary", use_container_width=True):
@@ -252,7 +296,15 @@ def render_crear(
                 foto_guardada = guardar_foto_empleado_archivo(c_foto_file, pin_limpio)
 
                 insert_cols = ["pin", "cedula", "nombres", "empacadora_id", "departamento_id", "area", "activo"]
-                insert_vals = [pin_limpio, pin_limpio, nombre_limpio, suc_base_id, mapa_dep[e_dep_label], area_principal_guardada, e_activo]
+                insert_vals = [
+                    pin_limpio,
+                    pin_limpio,
+                    nombre_limpio,
+                    suc_base_id,
+                    mapa_dep[e_dep_label],
+                    area_principal_guardada,
+                    e_activo,
+                ]
                 update_sets = [
                     "cedula = EXCLUDED.cedula",
                     "nombres = EXCLUDED.nombres",
@@ -267,7 +319,11 @@ def render_crear(
                     insert_vals.append(foto_guardada)
                     update_sets.append("foto_url = EXCLUDED.foto_url")
                 if col_cargo_emp:
-                    val_cg = mapa_cargo_id[cargo_limpio] if col_cargo_emp == "cargo_id" and cargo_limpio in mapa_cargo_id else cargo_limpio
+                    val_cg = (
+                        mapa_cargo_id[cargo_limpio]
+                        if col_cargo_emp == "cargo_id" and cargo_limpio in mapa_cargo_id
+                        else cargo_limpio
+                    )
                     insert_cols.append(col_cargo_emp)
                     insert_vals.append(val_cg)
                     update_sets.append(f"{col_cargo_emp} = EXCLUDED.{col_cargo_emp}")
@@ -294,8 +350,14 @@ def render_crear(
                 conn.close()
                 conn = None
                 limpiar_caches_empleados()
+                _limpiar_caches_listado_y_filtros()
 
-                res_sync = notificar_sincronizacion_biometricos(pin_limpio, nombre_limpio, asignaciones_crear, bool(e_activo))
+                res_sync = notificar_sincronizacion_biometricos(
+                    pin_limpio,
+                    nombre_limpio,
+                    asignaciones_crear,
+                    bool(e_activo),
+                )
                 res_tpl = _repartir_plantillas_si_aplica(pin_limpio, bool(e_activo))
                 st.session_state["emp_flash_ok"] = (
                     f"¡Empleado '{nombre_limpio}' (PIN {pin_limpio}) guardado con éxito con "
@@ -359,14 +421,18 @@ def render_editar(
         st.info("Seleccione un empleado con la acción EDITAR del listado para editarlo.")
         return
 
-    mapa_suc = {f"[{r['codigo']}] {r['nombre']}": int(r["id"]) for _, r in df_sucursales.iterrows()}
+    mapa_suc = {f"[{r['codigo']}] {r['nombre']}": int(r["id"]) for r in df_sucursales.to_dict(orient="records")}
     labels_suc = list(mapa_suc.keys())
     todas_suc_ids = list(mapa_suc.values())
 
     emp_actual = df_emp_ed.iloc[0]
     pin_target = str(emp_actual["pin"])
     h_actual, r_actual = obtener_conteo_biometria([pin_target]).get(pin_target, (0, 0))
-    foto_actual_ref = str(emp_actual["foto_url_val"]) if "foto_url_val" in emp_actual and pd.notna(emp_actual["foto_url_val"]) else ""
+    foto_actual_ref = (
+        str(emp_actual["foto_url_val"])
+        if "foto_url_val" in emp_actual and pd.notna(emp_actual["foto_url_val"])
+        else ""
+    )
 
     df_auth = run_query(
         "SELECT empacadora_id, UPPER(TRIM(area_autorizada)) AS area_autorizada FROM empleado_haciendas WHERE pin_empleado = %s;",
@@ -376,7 +442,7 @@ def render_editar(
     areas_previas_lista: list[str] = []
     permisos_anteriores_set: set[tuple[int, str]] = set()
     if not df_auth.empty:
-        for _, row_a in df_auth.iterrows():
+        for row_a in df_auth.to_dict(orient="records"):
             sid = int(row_a["empacadora_id"])
             area_a = norm_area_fisica(row_a["area_autorizada"])
             if area_a:
@@ -385,15 +451,24 @@ def render_editar(
                     areas_previas_lista.append(area_a)
 
     idx_base = next((i for i, lbl in enumerate(labels_suc) if mapa_suc[lbl] == emp_actual["empacadora_id"]), 0)
-    ee_suc_base_label = st.selectbox("Sucursal Principal (Procedencia) *", labels_suc, index=idx_base, key="edit_emp_hac_base")
+    ee_suc_base_label = st.selectbox(
+        "Sucursal Principal (Procedencia) *",
+        labels_suc,
+        index=idx_base,
+        key="edit_emp_hac_base",
+    )
     suc_edit_base_id = mapa_suc[ee_suc_base_label]
 
-    deptos_edit = df_departamentos[df_departamentos["empacadora_id"] == suc_edit_base_id] if not df_departamentos.empty else pd.DataFrame()
+    deptos_edit = (
+        df_departamentos[df_departamentos["empacadora_id"] == suc_edit_base_id]
+        if not df_departamentos.empty
+        else pd.DataFrame()
+    )
     if deptos_edit.empty:
         st.warning("La sucursal seleccionada no tiene departamentos activos registrados.")
         return
 
-    mapa_dep_ed = {r["nombre"]: int(r["id"]) for _, r in deptos_edit.iterrows()}
+    mapa_dep_ed = {r["nombre"]: int(r["id"]) for r in deptos_edit.to_dict(orient="records")}
     labels_dep_ed = list(mapa_dep_ed.keys())
     idx_dep_actual = next((i for i, lbl in enumerate(labels_dep_ed) if mapa_dep_ed[lbl] == emp_actual["departamento_id"]), 0)
 
@@ -450,7 +525,12 @@ def render_editar(
         else:
             ee_fecha_ingreso = ee_fecha_contrato
 
-    ee_activo = _render_fila_estado_y_biometria(bool(emp_actual["activo"]), int(h_actual), int(r_actual), f"ed_act_{pin_target}")
+    ee_activo = _render_fila_estado_y_biometria(
+        bool(emp_actual["activo"]),
+        int(h_actual),
+        int(r_actual),
+        f"ed_act_{pin_target}",
+    )
 
     st.markdown("#### Foto y Áreas Autorizadas")
     col_foto_e, col_area_e = st.columns([1.25, 1.75], vertical_alignment="top")
@@ -458,7 +538,11 @@ def render_editar(
         foto_prev_src = resolver_foto_empleado(foto_actual_ref, base_dir)
         if foto_prev_src:
             st.image(foto_prev_src, caption="Foto actual", width=72)
-        ed_foto_file = st.file_uploader("Actualizar Foto (JPG / PNG / WEBP)", type=["jpg", "jpeg", "png", "webp"], key=f"ed_foto_file_{pin_target}")
+        ed_foto_file = st.file_uploader(
+            "Actualizar Foto (JPG / PNG / WEBP)",
+            type=["jpg", "jpeg", "png", "webp"],
+            key=f"ed_foto_file_{pin_target}",
+        )
     with col_area_e:
         asignaciones_editar = _render_selector_areas_derecha_foto(
             suc_edit_base_id,
@@ -504,16 +588,40 @@ def render_editar(
                 cur = conn.cursor()
                 nombre_nuevo_limpio = ee_nombres.strip().upper()
                 area_prin_edit = asignaciones_editar[0][1]
-                foto_actualizada = guardar_foto_empleado_archivo(ed_foto_file, pin_nuevo_limpio, foto_actual=foto_actual_ref or None)
+                foto_actualizada = guardar_foto_empleado_archivo(
+                    ed_foto_file,
+                    pin_nuevo_limpio,
+                    foto_actual=foto_actual_ref or None,
+                )
 
-                upd_fields = ["pin=%s", "cedula=%s", "nombres=%s", "empacadora_id=%s", "departamento_id=%s", "area=%s", "activo=%s"]
-                upd_params = [pin_nuevo_limpio, pin_nuevo_limpio, nombre_nuevo_limpio, suc_edit_base_id, mapa_dep_ed[ee_dep_label], area_prin_edit, ee_activo]
+                upd_fields = [
+                    "pin=%s",
+                    "cedula=%s",
+                    "nombres=%s",
+                    "empacadora_id=%s",
+                    "departamento_id=%s",
+                    "area=%s",
+                    "activo=%s",
+                ]
+                upd_params = [
+                    pin_nuevo_limpio,
+                    pin_nuevo_limpio,
+                    nombre_nuevo_limpio,
+                    suc_edit_base_id,
+                    mapa_dep_ed[ee_dep_label],
+                    area_prin_edit,
+                    ee_activo,
+                ]
 
                 if "foto_url" in cols_emp and foto_actualizada:
                     upd_fields.append("foto_url=%s")
                     upd_params.append(foto_actualizada)
                 if col_cargo_emp:
-                    val_cg = mapa_cargo_id_ed[cargo_ed_limpio] if col_cargo_emp == "cargo_id" and cargo_ed_limpio in mapa_cargo_id_ed else cargo_ed_limpio
+                    val_cg = (
+                        mapa_cargo_id_ed[cargo_ed_limpio]
+                        if col_cargo_emp == "cargo_id" and cargo_ed_limpio in mapa_cargo_id_ed
+                        else cargo_ed_limpio
+                    )
                     upd_fields.append(f"{col_cargo_emp}=%s")
                     upd_params.append(val_cg)
                 if col_fecha_emp:
@@ -535,11 +643,21 @@ def render_editar(
                 conn.close()
                 conn = None
                 limpiar_caches_empleados()
+                _limpiar_caches_listado_y_filtros()
 
                 if pin_nuevo_limpio != pin_target and permisos_anteriores_set:
-                    notificar_sincronizacion_biometricos(pin_target, nombre_nuevo_limpio, list(permisos_anteriores_set), activo=False)
+                    notificar_sincronizacion_biometricos(
+                        pin_target,
+                        nombre_nuevo_limpio,
+                        list(permisos_anteriores_set),
+                        activo=False,
+                    )
 
-                permisos_revocados = list(permisos_anteriores_set - permisos_edit_set) if pin_nuevo_limpio == pin_target else []
+                permisos_revocados = (
+                    list(permisos_anteriores_set - permisos_edit_set)
+                    if pin_nuevo_limpio == pin_target
+                    else []
+                )
                 res_sync_upd = notificar_sincronizacion_biometricos(
                     pin_nuevo_limpio,
                     nombre_nuevo_limpio,
@@ -564,8 +682,13 @@ def render_editar(
                 st.error(f"Error al actualizar: {ex}")
 
     if btn_e_del:
-        ok_baja, nivel_baja, msg_baja = ejecutar_baja_empleado(pin_target, str(emp_actual["nombres"]), bool(emp_actual["activo"]))
+        ok_baja, nivel_baja, msg_baja = ejecutar_baja_empleado(
+            pin_target,
+            str(emp_actual["nombres"]),
+            bool(emp_actual["activo"]),
+        )
         if ok_baja:
+            _limpiar_caches_listado_y_filtros()
             st.session_state.emp_editar_pin = None
             st.session_state.emp_modo_vista = "listado"
             st.session_state.emp_restaurar_filtros_pendiente = True

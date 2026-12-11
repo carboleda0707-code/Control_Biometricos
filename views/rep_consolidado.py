@@ -1,34 +1,184 @@
 # -*- coding: utf-8 -*-
-from datetime import date
+from datetime import date, time
 import pandas as pd
 import streamlit as st
 from rep_common import (
-    PAGE_SIZE,
+    _a_time_seguro,
     cargar_reglas_horario_rango,
     consultar_df_cacheado,
     es_marca_unica_salida,
     formatear_horas_minutos,
     lbl,
     rango_excede_limite,
-    render_descarga_excel_directa,
-    render_paginacion,
-    resolver_regla_dia,
+    render_bloque_listado_paginado,
     selector_area_hacienda,
     selector_hacienda,
 )
 from rep_marcaciones import construir_sql_marcaciones
 
+FILAS_POR_PAGINA = 10
 
-@st.cache_data(ttl=60, show_spinner=False)
+
+def _aplicar_estilo_compacto_consolidado() -> None:
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stVerticalBlock"] {
+            gap: 0.25rem !important;
+        }
+        div[data-testid="element-container"]:has(div[data-testid="stDataFrame"]),
+        div[data-testid="stDataFrame"],
+        div[data-testid="stDataFrame"] > div {
+            margin-top: 0px !important;
+            margin-bottom: 2px !important;
+            padding-top: 0px !important;
+        }
+        .rep-toolbar-spacer {
+            height: 0.95rem !important;
+            margin: 0 !important;
+            padding: 0 !important;
+        }
+
+        div[data-testid="stSelectbox"] label,
+        div[data-testid="stTextInput"] label,
+        div[data-testid="stDateInput"] label {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            font-size: 0.68rem !important;
+            line-height: 1.05 !important;
+            margin-bottom: 1px !important;
+        }
+        div[data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+        div[data-testid="stTextInput"] input,
+        div[data-testid="stDateInput"] input {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            min-height: 27px !important;
+            height: 27px !important;
+            font-size: 0.72rem !important;
+            padding-top: 1px !important;
+            padding-bottom: 1px !important;
+        }
+
+        div[data-testid="stDataFrame"] [role="gridcell"],
+        div[data-testid="stDataFrame"] [role="columnheader"],
+        table, th, td {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            font-size: 0.72rem !important;
+            line-height: 1.08 !important;
+        }
+        th {
+            padding: 3px 6px !important;
+        }
+        td {
+            padding: 2px 6px !important;
+        }
+
+        div[data-testid="stButton"] > button,
+        div[data-testid="stDownloadButton"] > button {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            min-height: 27px !important;
+            height: 27px !important;
+            font-size: 0.72rem !important;
+            padding: 1px 8px !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _preparar_reglas_rapidas(df_reglas: pd.DataFrame | None) -> list[dict]:
+    """Convierte df_reglas una sola vez en una lista ligera ordenada por prioridad."""
+    if df_reglas is None or df_reglas.empty:
+        return []
+
+    orden_ambito = {"EMPLEADO": 1, "CARGO": 2, "DEPARTAMENTO": 3}
+    reglas_prep: list[dict] = []
+
+    for row in df_reglas.itertuples(index=False):
+        h_ent = _a_time_seguro(getattr(row, "hora_entrada", None))
+        h_sal = _a_time_seguro(getattr(row, "hora_salida", None))
+        if h_ent is None and h_sal is None:
+            continue
+
+        v_desde_raw = getattr(row, "vigente_desde", None)
+        v_hasta_raw = getattr(row, "vigente_hasta", None)
+        v_desde = pd.Timestamp(v_desde_raw).date() if pd.notna(v_desde_raw) else None
+        v_hasta = pd.Timestamp(v_hasta_raw).date() if pd.notna(v_hasta_raw) else None
+
+        ambito = str(getattr(row, "ambito", "") or "").strip().upper()
+        pin_emp = str(getattr(row, "pin_empleado", "") or "").strip()
+
+        cargo_raw = getattr(row, "cargo_id", None)
+        cargo_id = int(cargo_raw) if cargo_raw is not None and not pd.isna(cargo_raw) else None
+
+        depto_raw = getattr(row, "departamento_id", None)
+        depto_id = int(depto_raw) if depto_raw is not None and not pd.isna(depto_raw) else None
+
+        prio_raw = getattr(row, "prioridad", None)
+        prioridad = int(prio_raw) if prio_raw is not None and not pd.isna(prio_raw) else 999
+
+        asig_raw = getattr(row, "asig_id", None)
+        asig_id = int(asig_raw) if asig_raw is not None and not pd.isna(asig_raw) else 0
+
+        reglas_prep.append({
+            "ambito": ambito,
+            "pin_empleado": pin_emp,
+            "cargo_id": cargo_id,
+            "depto_id": depto_id,
+            "v_desde": v_desde,
+            "v_hasta": v_hasta,
+            "h_ent": h_ent,
+            "h_sal": h_sal,
+            "clave": (orden_ambito.get(ambito, 9), prioridad, -asig_id),
+        })
+
+    reglas_prep.sort(key=lambda x: x["clave"])
+    return reglas_prep
+
+
+def _resolver_regla_rapida(
+    reglas_prep: list[dict],
+    dia: date,
+    pin: str,
+    cargo_id=None,
+    depto_id=None,
+) -> tuple[time | None, time | None]:
+    if not reglas_prep or dia is None:
+        return None, None
+
+    pin_str = str(pin or "").strip()
+    c_id = int(cargo_id) if cargo_id is not None and not pd.isna(cargo_id) else None
+    d_id = int(depto_id) if depto_id is not None and not pd.isna(depto_id) else None
+
+    for r in reglas_prep:
+        if r["v_desde"] is not None and dia < r["v_desde"]:
+            continue
+        if r["v_hasta"] is not None and dia > r["v_hasta"]:
+            continue
+
+        ambito = r["ambito"]
+        if ambito == "EMPLEADO":
+            if pin_str and r["pin_empleado"] == pin_str:
+                return r["h_ent"], r["h_sal"]
+        elif ambito == "CARGO":
+            if c_id is not None and r["cargo_id"] == c_id:
+                return r["h_ent"], r["h_sal"]
+        elif ambito == "DEPARTAMENTO":
+            if d_id is not None and r["depto_id"] == d_id:
+                return r["h_ent"], r["h_sal"]
+
+    return None, None
+
+
 def preparar_consolidado_empleados(
     df_marc: pd.DataFrame,
     sin_area_lbl: str,
     sin_emp_lbl: str,
     texto_inconsistencia: str = "Inconsistencia",
     df_reglas: pd.DataFrame | None = None,
-) -> tuple[list[dict], pd.DataFrame]:
+) -> pd.DataFrame:
     if df_marc is None or df_marc.empty:
-        return [], pd.DataFrame()
+        return pd.DataFrame()
 
     m = df_marc.copy()
     m["fecha_hora_dt"] = pd.to_datetime(m["fecha_hora"], errors="coerce")
@@ -55,8 +205,10 @@ def preparar_consolidado_empleados(
         na_position="last",
     )
 
-    grupos_empleados: list[dict] = []
-    filas_excel: list[dict] = []
+    reglas_prep = _preparar_reglas_rapidas(df_reglas)
+    cache_reglas: dict[tuple[date, str, object, object], tuple[time | None, time | None]] = {}
+
+    filas_consolidado: list[dict] = []
 
     for (nombre_emp, pin_emp), emp_df in m.groupby(["nombre_limpio", "pin_limpio"], sort=False):
         depto_val = (
@@ -75,8 +227,9 @@ def preparar_consolidado_empleados(
             if "cargo_id" in emp_df.columns and not emp_df["cargo_id"].dropna().empty
             else None
         )
+        c_key = None if cargo_id_val is None or pd.isna(cargo_id_val) else int(cargo_id_val)
+        d_key = None if depto_id_val is None or pd.isna(depto_id_val) else int(depto_id_val)
 
-        filas_resumen_emp: list[dict] = []
         for (area_nom, fecha_dia), sub_df in emp_df.groupby(["area_grp", "fecha_str"], sort=False):
             marcas_validas = sub_df["fecha_hora_dt"].dropna().sort_values()
             cant_marcas = len(sub_df)
@@ -93,13 +246,13 @@ def preparar_consolidado_empleados(
             elif cant_marcas == 1 or len(marcas_validas) == 1:
                 dt_unica = marcas_validas.iloc[0]
                 hora_fmt = dt_unica.strftime("%H:%M:%S")
-                h_ent, h_sal = resolver_regla_dia(
-                    df_reglas,
-                    dt_unica.date(),
-                    pin_emp,
-                    cargo_id=cargo_id_val,
-                    depto_id=depto_id_val,
-                )
+                dia_dt = dt_unica.date()
+                clave_r = (dia_dt, pin_emp, c_key, d_key)
+                if clave_r not in cache_reglas:
+                    cache_reglas[clave_r] = _resolver_regla_rapida(
+                        reglas_prep, dia_dt, pin_emp, cargo_id=c_key, depto_id=d_key
+                    )
+                h_ent, h_sal = cache_reglas[clave_r]
                 if es_marca_unica_salida(dt_unica.to_pydatetime(), h_ent, h_sal):
                     hora_entrada = ""
                     hora_salida = hora_fmt
@@ -117,7 +270,7 @@ def preparar_consolidado_empleados(
                     texto_inconsistencia=texto_inconsistencia,
                 )
 
-            fila_dia = {
+            filas_consolidado.append({
                 "empleado": nombre_emp,
                 "cedula": pin_emp,
                 "hacienda_ubicacion": hacienda_val,
@@ -128,73 +281,41 @@ def preparar_consolidado_empleados(
                 "entrada": hora_entrada,
                 "salida": hora_salida,
                 "total_horas": total_horas_txt,
-            }
-            filas_excel.append(fila_dia)
-            filas_resumen_emp.append({
-                "fecha": fecha_dia,
-                "area_consolidada": area_nom,
-                "hacienda_ubicacion": hacienda_val,
-                "entrada": hora_entrada,
-                "salida": hora_salida,
-                "total_horas": total_horas_txt,
             })
 
-        grupos_empleados.append({
-            "nombre": nombre_emp,
-            "pin": pin_emp,
-            "departamento": depto_val,
-            "cargo": cargo_val,
-            "total_dias": len(filas_resumen_emp),
-            "df_dias": pd.DataFrame(filas_resumen_emp),
-        })
-
-    return grupos_empleados, pd.DataFrame(filas_excel)
+    return pd.DataFrame(filas_consolidado)
 
 
-def _render_consolidado_vista(
-    grupos_empleados: list[dict],
-    cols_cfg_detalle: dict,
-    df_consolidado_plano: pd.DataFrame,
-    cols_plano_cfg: dict,
-    etiqueta_total: str = "",
-    state_key: str = "rep_cons_page",
-    page_size: int = PAGE_SIZE,
-):
-    if not grupos_empleados or df_consolidado_plano.empty:
-        return
+def _filtrar_df_por_texto(df: pd.DataFrame, texto_busqueda: str) -> pd.DataFrame:
+    termino = str(texto_busqueda or "").strip().lower()
+    if not termino or df is None or df.empty:
+        return df
 
-    render_paginacion(
-        df_consolidado_plano,
-        state_key=state_key,
-        column_config=cols_plano_cfg,
-        page_size=page_size,
-        etiqueta_total=etiqueta_total,
-    )
+    mascara = pd.Series(False, index=df.index)
+    for col in ("cedula", "empleado"):
+        if col in df.columns:
+            mascara = mascara | df[col].fillna("").astype(str).str.lower().str.contains(termino, regex=False)
+    return df[mascara].reset_index(drop=True)
 
-    opciones_emp = {
-        f"{emp['nombre']} — {emp['pin']} ({emp['total_dias']} d)": idx
-        for idx, emp in enumerate(grupos_empleados)
-    }
-    labels_emp = list(opciones_emp.keys())
-    if labels_emp:
-        sel_emp_lbl = st.selectbox(
-            "Detalle diario por colaborador (opcional)",
-            labels_emp,
-            key=f"{state_key}_sel_emp",
-        )
-        emp_sel = grupos_empleados[opciones_emp[sel_emp_lbl]]
-        partes_sub = [p.strip() for p in (emp_sel["departamento"], emp_sel["cargo"]) if p and p.strip()]
-        sub_txt = f" — {' • '.join(partes_sub)}" if partes_sub else ""
-        st.caption(f"Detalle de **{emp_sel['nombre']}** (`{emp_sel['pin']}`){sub_txt}")
-        st.dataframe(
-            emp_sel["df_dias"],
-            use_container_width=True,
-            hide_index=True,
-            column_config=cols_cfg_detalle,
-        )
+
+def _contar_empleados_consolidado(df: pd.DataFrame) -> int:
+    if df is None or df.empty:
+        return 0
+    if "cedula" in df.columns:
+        limpios = df["cedula"].fillna("").astype(str).str.strip()
+        no_vacios = limpios[limpios != ""]
+        if not no_vacios.empty:
+            return int(no_vacios.nunique())
+    if "empleado" in df.columns:
+        nombres = df["empleado"].fillna("").astype(str).str.strip()
+        no_vacios_nom = nombres[nombres != ""]
+        return int(no_vacios_nom.nunique())
+    return 0
 
 
 def render(cat: dict) -> pd.DataFrame:
+    _aplicar_estilo_compacto_consolidado()
+
     df_haciendas = cat["haciendas"]
     mapa_areas_hac = cat["mapa_areas_hac"]
     areas_fisicas = cat["areas_fisicas"]
@@ -255,11 +376,47 @@ def render(cat: dict) -> pd.DataFrame:
         "departamento": sel_depto_c,
         "cedula_pin": filtro_cedula_c.strip(),
     }
+
     if btn_buscar_cons:
         consultar_df_cacheado.clear()
         st.session_state["rep_cons_applied"] = filtros_actuales
         st.session_state["rep_cons_page"] = 1
         st.session_state["rep_cons_ejecutado"] = True
+
+        if filtros_actuales["desde"] > filtros_actuales["hasta"]:
+            st.session_state["rep_cons_df"] = pd.DataFrame()
+            st.session_state["rep_cons_emp_count"] = 0
+        elif rango_excede_limite(filtros_actuales["desde"], filtros_actuales["hasta"]):
+            st.session_state["rep_cons_df"] = pd.DataFrame()
+            st.session_state["rep_cons_emp_count"] = 0
+        else:
+            with st.spinner("Consolidando marcaciones..."):
+                sql_cons, params_c = construir_sql_marcaciones(
+                    f_desde=filtros_actuales["desde"],
+                    f_hasta=filtros_actuales["hasta"],
+                    hac_id=filtros_actuales["hac_id"],
+                    area_filtro=filtros_actuales["area_biometrico"],
+                    todas_areas_label=todas_areas_lbl,
+                    cedula_pin="",
+                    departamento=filtros_actuales["departamento"],
+                    todos_deptos_label=todos_deptos_lbl,
+                    orden="ASC",
+                )
+                df_raw_cons = consultar_df_cacheado(sql_cons, params_c)
+                df_reglas = cargar_reglas_horario_rango(
+                    filtros_actuales["desde"],
+                    filtros_actuales["hasta"],
+                )
+                df_cons = preparar_consolidado_empleados(
+                    df_raw_cons,
+                    sin_area_lbl=sin_area_lbl,
+                    sin_emp_lbl=sin_emp_lbl,
+                    texto_inconsistencia=inconsistencia_marca_lbl,
+                    df_reglas=df_reglas,
+                )
+                df_cons = _filtrar_df_por_texto(df_cons, filtros_actuales["cedula_pin"])
+                st.session_state["rep_cons_df"] = df_cons
+                st.session_state["rep_cons_emp_count"] = _contar_empleados_consolidado(df_cons)
 
     if not st.session_state.get("rep_cons_ejecutado"):
         st.caption(f"Seleccione los filtros y pulse **{btn_buscar_lbl}** para generar el consolidado.")
@@ -269,72 +426,43 @@ def render(cat: dict) -> pd.DataFrame:
 
     if aplicados["desde"] > aplicados["hasta"]:
         st.warning(lbl(lbls, "WARN_RANGO_FECHAS"))
-    elif rango_excede_limite(aplicados["desde"], aplicados["hasta"]):
+        return df_resultado_cons
+
+    if rango_excede_limite(aplicados["desde"], aplicados["hasta"]):
         st.warning(warn_limite_rango_lbl)
+        return df_resultado_cons
+
+    df_resultado_cons = st.session_state.get("rep_cons_df", pd.DataFrame())
+    total_emp = int(st.session_state.get("rep_cons_emp_count", 0) or 0)
+
+    if df_resultado_cons is not None and not df_resultado_cons.empty:
+        extra_emp_txt = f"<strong>Empleados:</strong> {total_emp}"
+        cols_cons_excel = {
+            "empleado": lbl(lbls, "COL_NOMBRES"),
+            "cedula": lbl(lbls, "COL_CEDULA"),
+            "hacienda_ubicacion": lbl(lbls, "COL_HACIENDA"),
+            "area_consolidada": lbl(lbls, "COL_AREA"),
+            "departamento": lbl(lbls, "COL_DEPTO"),
+            "cargo": lbl(lbls, "COL_CARGO"),
+            "fecha": lbl(lbls, "COL_FECHA"),
+            "entrada": lbl(lbls, "COL_ENTRADA"),
+            "salida": lbl(lbls, "COL_SALIDA"),
+            "total_horas": lbl(lbls, "COL_TOTAL_HORAS"),
+        }
+        render_bloque_listado_paginado(
+            df=df_resultado_cons,
+            state_key="rep_cons_page",
+            column_config=cols_cons_excel,
+            page_size=FILAS_POR_PAGINA,
+            etiqueta_total=lbl(lbls, "TOTAL_MARCACIONES"),
+            nombre_base_excel=f"{lbl(lbls, 'ARCHIVO_CONSOLIDADO')}_{aplicados['desde']}_{aplicados['hasta']}",
+            titulo_hoja_excel=lbl(lbls, "HOJA_CONSOLIDADO"),
+            key_prefix_excel="rep_cons_xlsx",
+            label_descargar_excel=lbl(lbls, "BTN_DL_CONSOLIDADO"),
+            sugerencia_rango=sugerencia_rango_lbl,
+            texto_extra_total=extra_emp_txt,
+        )
     else:
-        sql_cons, params_c = construir_sql_marcaciones(
-            f_desde=aplicados["desde"],
-            f_hasta=aplicados["hasta"],
-            hac_id=aplicados["hac_id"],
-            area_filtro=aplicados["area_biometrico"],
-            todas_areas_label=todas_areas_lbl,
-            cedula_pin=aplicados["cedula_pin"],
-            departamento=aplicados["departamento"],
-            todos_deptos_label=todos_deptos_lbl,
-            orden="ASC",
-        )
-        df_raw_cons = consultar_df_cacheado(sql_cons, params_c)
-        df_reglas = cargar_reglas_horario_rango(aplicados["desde"], aplicados["hasta"])
-
-        grupos_emp, df_resultado_cons = preparar_consolidado_empleados(
-            df_raw_cons,
-            sin_area_lbl=sin_area_lbl,
-            sin_emp_lbl=sin_emp_lbl,
-            texto_inconsistencia=inconsistencia_marca_lbl,
-            df_reglas=df_reglas,
-        )
-
-        if grupos_emp:
-            cols_cfg_detalle = {
-                "fecha": lbl(lbls, "COL_FECHA"),
-                "area_consolidada": lbl(lbls, "COL_AREA"),
-                "hacienda_ubicacion": lbl(lbls, "COL_HACIENDA"),
-                "entrada": lbl(lbls, "COL_ENTRADA"),
-                "salida": lbl(lbls, "COL_SALIDA"),
-                "total_horas": lbl(lbls, "COL_TOTAL_HORAS"),
-            }
-            cols_cons_excel = {
-                "empleado": lbl(lbls, "COL_NOMBRES"),
-                "cedula": lbl(lbls, "COL_CEDULA"),
-                "hacienda_ubicacion": lbl(lbls, "COL_HACIENDA"),
-                "area_consolidada": lbl(lbls, "COL_AREA"),
-                "departamento": lbl(lbls, "COL_DEPTO"),
-                "cargo": lbl(lbls, "COL_CARGO"),
-                "fecha": lbl(lbls, "COL_FECHA"),
-                "entrada": lbl(lbls, "COL_ENTRADA"),
-                "salida": lbl(lbls, "COL_SALIDA"),
-                "total_horas": lbl(lbls, "COL_TOTAL_HORAS"),
-            }
-            _render_consolidado_vista(
-                grupos_emp,
-                cols_cfg_detalle=cols_cfg_detalle,
-                df_consolidado_plano=df_resultado_cons,
-                cols_plano_cfg=cols_cons_excel,
-                etiqueta_total=lbl(lbls, "TOTAL_MARCACIONES"),
-                state_key="rep_cons_page",
-                page_size=PAGE_SIZE,
-            )
-            render_descarga_excel_directa(
-                df_resultado_cons,
-                nombre_base=f"{lbl(lbls, 'ARCHIVO_CONSOLIDADO')}_{aplicados['desde']}_{aplicados['hasta']}",
-                titulo_hoja=lbl(lbls, "HOJA_CONSOLIDADO"),
-                column_labels=cols_cons_excel,
-                key_prefix="rep_cons_xlsx",
-                label_descargar=lbl(lbls, "BTN_DL_CONSOLIDADO"),
-                label_total=lbl(lbls, "TOTAL_MARCACIONES"),
-                sugerencia_rango=sugerencia_rango_lbl,
-            )
-        else:
-            st.info(lbl(lbls, "SIN_RESULTADOS_CONSOLIDADO"))
+        st.info(lbl(lbls, "SIN_RESULTADOS_CONSOLIDADO"))
 
     return df_resultado_cons

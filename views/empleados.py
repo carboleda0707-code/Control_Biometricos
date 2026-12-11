@@ -10,7 +10,7 @@ _RAIZ_PROYECTO = Path(__file__).resolve().parent.parent
 if str(_RAIZ_PROYECTO) not in sys.path:
     sys.path.insert(0, str(_RAIZ_PROYECTO))
 
-from views.empleados_biometria import obtener_conteo_biometria
+from views.empleados_biometria import limpiar_caches_empleados, obtener_conteo_biometria
 from views.empleados_db import (
     cargar_cargos_bd,
     leer_cfg_emp,
@@ -77,6 +77,38 @@ def _obtener_submodulo(nombres_modulo: tuple[str, ...]):
     return None
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _cargar_sucursales_activas() -> pd.DataFrame:
+    return run_query(
+        """
+        SELECT e.id, e.codigo, e.nombre, c.nombre AS compania
+        FROM empacadoras e
+        JOIN companias c ON e.compania_id = c.id
+        WHERE e.activa = TRUE
+        ORDER BY c.nombre ASC, e.codigo ASC;
+        """,
+        fetch=True,
+    )
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _cargar_deptos_filtro(suc_filtro_id: int | None) -> list[str]:
+    sql_dep = (
+        "SELECT DISTINCT nombre FROM departamentos WHERE activo = TRUE AND empacadora_id = %s ORDER BY nombre ASC;"
+        if suc_filtro_id is not None
+        else "SELECT DISTINCT nombre FROM departamentos WHERE activo = TRUE ORDER BY nombre ASC;"
+    )
+    df_d = run_query(sql_dep, (int(suc_filtro_id),) if suc_filtro_id is not None else None, fetch=True)
+    if df_d.empty or "nombre" not in df_d.columns:
+        return []
+    return [str(x).strip() for x in df_d["nombre"].dropna().tolist() if str(x).strip()]
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def _consultar_listado_empleados_cached(sql: str, params_tuple: tuple | None) -> pd.DataFrame:
+    return run_query(sql, params_tuple, fetch=True)
+
+
 def render() -> None:
     st.session_state.setdefault("emp_modo_vista", "listado")
     st.session_state.setdefault("emp_pagina", 1)
@@ -110,16 +142,7 @@ def render() -> None:
                 st.warning(f"No se encontró `{sub_key}.py` con función `render()`.")
             return
 
-    df_sucursales = run_query(
-        """
-        SELECT e.id, e.codigo, e.nombre, c.nombre AS compania
-        FROM empacadoras e
-        JOIN companias c ON e.compania_id = c.id
-        WHERE e.activa = TRUE
-        ORDER BY c.nombre ASC, e.codigo ASC;
-        """,
-        fetch=True,
-    )
+    df_sucursales = _cargar_sucursales_activas()
     df_cargos = cargar_cargos_bd()
     cols_emp = obtener_columnas_tabla("empleados")
     col_cargo_emp = resolver_columna_cargo_empleados(cols_emp)
@@ -165,7 +188,7 @@ def render() -> None:
 
     suc_filtro_opts: dict[str, int | None] = {
         f"[{r['codigo']}] {r['nombre']} ({r['compania']})": int(r["id"])
-        for _, r in df_sucursales.iterrows()
+        for r in df_sucursales.to_dict(orient="records")
     }
     suc_filtro_opts["Todas las Localidades"] = None
     labels_filtro_loc = list(suc_filtro_opts.keys())
@@ -178,7 +201,12 @@ def render() -> None:
 
     c_f1, c_f2, c_f3, c_f4, c_f5 = st.columns([1.85, 1.45, 1.15, 1.25, 1.15], vertical_alignment="center")
     with c_f1:
-        busqueda_txt = st.text_input("Buscar por nombre, cédula o PIN...", placeholder="Buscar por nombre, cédula o PIN...", label_visibility="collapsed", key="emp_filtro_txt")
+        busqueda_txt = st.text_input(
+            "Buscar por nombre, cédula o PIN...",
+            placeholder="Buscar por nombre, cédula o PIN...",
+            label_visibility="collapsed",
+            key="emp_filtro_txt",
+        )
     with c_f2:
         filtro_sel = st.selectbox("Localidad:", labels_filtro_loc, label_visibility="collapsed", key="emp_filtro_loc")
         suc_filtro_id = suc_filtro_opts[filtro_sel]
@@ -200,13 +228,8 @@ def render() -> None:
         area_bio_sel = st.selectbox("Áreas:", area_bio_opts, label_visibility="collapsed", key="emp_filtro_area_bio")
 
     with c_f4:
-        sql_dep = (
-            "SELECT DISTINCT nombre FROM departamentos WHERE activo = TRUE AND empacadora_id = %s ORDER BY nombre ASC;"
-            if suc_filtro_id is not None
-            else "SELECT DISTINCT nombre FROM departamentos WHERE activo = TRUE ORDER BY nombre ASC;"
-        )
-        df_deptos_filtro = run_query(sql_dep, (suc_filtro_id,) if suc_filtro_id is not None else None, fetch=True)
-        areas_opts = ["Departamentos"] + (df_deptos_filtro["nombre"].dropna().astype(str).tolist() if not df_deptos_filtro.empty else [])
+        deptos_lista = _cargar_deptos_filtro(suc_filtro_id)
+        areas_opts = ["Departamentos"] + deptos_lista
         if st.session_state.get("emp_filtro_area") not in areas_opts:
             st.session_state.emp_filtro_area = "Departamentos"
         area_sel = st.selectbox("Departamentos:", areas_opts, label_visibility="collapsed", key="emp_filtro_area")
@@ -256,15 +279,21 @@ def render() -> None:
     condiciones, params = [], []
 
     if suc_filtro_id is not None:
-        condiciones.append("(emp.empacadora_id = %s OR emp.pin IN (SELECT pin_empleado FROM empleado_haciendas WHERE empacadora_id = %s))")
+        condiciones.append(
+            "(emp.empacadora_id = %s OR EXISTS (SELECT 1 FROM empleado_haciendas eh_s WHERE eh_s.pin_empleado = emp.pin AND eh_s.empacadora_id = %s))"
+        )
         params.extend([suc_filtro_id, suc_filtro_id])
 
     if area_bio_norm is not None:
         if suc_filtro_id is not None:
-            condiciones.append("emp.pin IN (SELECT pin_empleado FROM empleado_haciendas WHERE empacadora_id = %s AND UPPER(TRIM(area_autorizada)) = %s)")
+            condiciones.append(
+                "EXISTS (SELECT 1 FROM empleado_haciendas eh_a WHERE eh_a.pin_empleado = emp.pin AND eh_a.empacadora_id = %s AND UPPER(TRIM(eh_a.area_autorizada)) = %s)"
+            )
             params.extend([suc_filtro_id, area_bio_norm])
         else:
-            condiciones.append("(UPPER(TRIM(COALESCE(emp.area, ''))) = %s OR emp.pin IN (SELECT pin_empleado FROM empleado_haciendas WHERE UPPER(TRIM(area_autorizada)) = %s))")
+            condiciones.append(
+                "(UPPER(TRIM(COALESCE(emp.area, ''))) = %s OR EXISTS (SELECT 1 FROM empleado_haciendas eh_a WHERE eh_a.pin_empleado = emp.pin AND UPPER(TRIM(eh_a.area_autorizada)) = %s))"
+            )
             params.extend([area_bio_norm, area_bio_norm])
 
     if area_sel and area_sel != "Departamentos":
@@ -291,7 +320,7 @@ def render() -> None:
         base_sql += " WHERE " + " AND ".join(condiciones)
 
     base_sql += f" GROUP BY emp.pin, emp.nombres, emp.empacadora_id, d.nombre, emp.area, emp.activo{cargo_group_sql} ORDER BY emp.nombres ASC;"
-    df_empleados = run_query(base_sql, tuple(params) if params else None, fetch=True)
+    df_empleados = _consultar_listado_empleados_cached(base_sql, tuple(params) if params else None)
 
     if df_empleados.empty:
         st.info("No hay empleados registrados para los criterios seleccionados.")
@@ -316,7 +345,7 @@ def render() -> None:
     for col_h, titulo_h in ((hc0, "#"), (hc1, "Cédula / PIN"), (hc2, "Nombre"), (hc3, "Departamento"), (hc4, "Cargo"), (hc5, "Área"), (hc6, "H/R"), (hc7, "Acciones")):
         col_h.markdown(f'<span class="bc-th-cell">{titulo_h}</span>', unsafe_allow_html=True)
 
-    for pos_rel, (_, row) in enumerate(df_pag.iterrows()):
+    for pos_rel, row in enumerate(df_pag.to_dict(orient="records")):
         nro_fila = ini_idx + pos_rel + 1
         pin_val = str(row["cedula_pin"])
         nom_val = str(row["nombres"])
@@ -355,6 +384,11 @@ def render() -> None:
             a_col2.markdown('<span class="bc-acc-sep-plain">-</span>', unsafe_allow_html=True)
             if a_col3.button("BORRAR", type="primary", key=f"row_del_{pin_val}_{nro_fila}"):
                 _, nivel_baja, msg_baja = ejecutar_baja_empleado(pin_val, nom_val, act_val)
+                if nivel_baja == "ok":
+                    _consultar_listado_empleados_cached.clear()
+                    _cargar_sucursales_activas.clear()
+                    _cargar_deptos_filtro.clear()
+                    limpiar_caches_empleados()
                 st.session_state[f"emp_flash_{nivel_baja}"] = msg_baja
                 st.rerun()
 

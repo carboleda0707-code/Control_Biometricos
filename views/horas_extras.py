@@ -18,6 +18,11 @@ from views.horarios import duracion_programada_horario
 PAGE_SIZE = 20
 
 
+def _fragmento_o_funcion(func):
+    frag = getattr(st, "fragment", None)
+    return frag(func) if callable(frag) else func
+
+
 def _run_query(sql: str, params=None, fetch: bool = False):
     conn = get_conn()
     cur = conn.cursor()
@@ -78,7 +83,60 @@ def _a_time(val) -> time | None:
         return None
 
 
-def _seleccionar_horario_para_fecha(horarios_turno: list[pd.Series], f_dia: date) -> pd.Series | None:
+def _a_date_seguro(val) -> date | None:
+    if val is None:
+        return None
+    if isinstance(val, date) and not isinstance(val, datetime):
+        return val
+    if isinstance(val, datetime):
+        return val.date()
+    try:
+        if pd.isna(val):
+            return None
+    except Exception:
+        pass
+    try:
+        return pd.to_datetime(val).date()
+    except Exception:
+        return None
+
+
+def _a_int_seguro(val) -> int | None:
+    if val is None:
+        return None
+    try:
+        if pd.isna(val):
+            return None
+        return int(val)
+    except Exception:
+        return None
+
+
+def _a_float_seguro(val, defecto: float) -> float:
+    if val is None:
+        return defecto
+    try:
+        if pd.isna(val):
+            return defecto
+        return float(val)
+    except Exception:
+        return defecto
+
+
+def _a_bool_seguro(val, defecto: bool) -> bool:
+    if val is None:
+        return defecto
+    if isinstance(val, bool):
+        return val
+    try:
+        if pd.isna(val):
+            return defecto
+    except Exception:
+        pass
+    return str(val).strip().lower() in ("1", "true", "yes", "si", "sí", "on")
+
+
+def _seleccionar_horario_para_fecha(horarios_turno: list[dict], f_dia: date) -> dict | None:
     if not horarios_turno:
         return None
     iso_dow = str(f_dia.isoweekday())
@@ -92,7 +150,7 @@ def _seleccionar_horario_para_fecha(horarios_turno: list[pd.Series], f_dia: date
 
 def _ajustar_marcaciones_con_tolerancia_y_receso(
     marcas_dt: list[datetime],
-    hr_sel: pd.Series | None,
+    hr_sel: dict | None,
     g_ent_min: int,
     g_sal_min: int,
     desc_regla_def: bool,
@@ -138,12 +196,12 @@ def _ajustar_marcaciones_con_tolerancia_y_receso(
 
     minutos_brutos = (t_sal_efectiva - t_ent_efectiva).total_seconds() / 60.0
 
-    if hr_sel is not None and pd.notna(hr_sel.get("descontar_receso")):
-        desc_receso = bool(hr_sel.get("descontar_receso"))
+    if hr_sel is not None and hr_sel.get("descontar_receso") is not None:
+        desc_receso = _a_bool_seguro(hr_sel.get("descontar_receso"), desc_regla_def)
     else:
         desc_receso = bool(desc_regla_def)
 
-    rec_min = int(hr_sel.get("receso_minutos") or 0) if hr_sel is not None else 0
+    rec_min = int(_a_float_seguro(hr_sel.get("receso_minutos"), 0.0)) if hr_sel is not None else 0
     rec_min = max(0, rec_min)
 
     if desc_receso and rec_min > 0 and minutos_brutos > rec_min:
@@ -164,7 +222,6 @@ def _clave_mes(f_dia: date) -> str:
 
 
 def _df_a_excel_bytes(df: pd.DataFrame, sheet_name: str = "Reporte") -> tuple[bytes, str]:
-    """Convierte un DataFrame a bytes de Excel (.xlsx), con respaldo CSV si falta openpyxl."""
     hoja = (sheet_name or "Reporte")[:31]
     try:
         output = io.BytesIO()
@@ -177,7 +234,6 @@ def _df_a_excel_bytes(df: pd.DataFrame, sheet_name: str = "Reporte") -> tuple[by
 
 
 def _construir_df_detallado_export(df_calc: pd.DataFrame) -> pd.DataFrame:
-    """Construye una tabla plana que replica el reporte detallado (membrete, días y totales por empleado)."""
     filas = []
     for _, grp in df_calc.groupby(["pin", "colaborador"], sort=False, dropna=False):
         grp_ord = grp.sort_values("fecha")
@@ -192,24 +248,24 @@ def _construir_df_detallado_export(df_calc: pd.DataFrame) -> pd.DataFrame:
         tot_he_rango = round(float(grp_ord["horas_extras_calculadas"].sum()), 2)
         tot_he_exc = round(float(grp_ord["horas_extras_excedentes"].sum()), 2)
 
-        for _, r in grp_ord.iterrows():
+        for r in grp_ord.itertuples(index=False):
             filas.append({
                 "Nombre": colab_v,
                 "Cédula": ced_v,
                 "Departamento": dep_v,
                 "Cargo": car_v,
                 "Esquema": esq_v,
-                "Fecha": str(r["fecha"]),
-                "Primera marca": _texto_limpio(r.get("primera_marca"), ""),
-                "Última marca": _texto_limpio(r.get("ultima_marca"), ""),
-                "H. programadas": round(float(r.get("horas_programadas") or 0.0), 2),
-                "H. trabajadas": round(float(r.get("horas_trabajadas") or 0.0), 2),
-                "H. ordinarias": round(float(r.get("horas_ordinarias") or 0.0), 2),
-                "H. extras reales": round(float(r.get("horas_extras_reales") or 0.0), 2),
-                "H. extras en rango": round(float(r.get("horas_extras_calculadas") or 0.0), 2),
-                "Excedente": round(float(r.get("horas_extras_excedentes") or 0.0), 2),
-                "Estado RR. HH.": _texto_limpio(r.get("estado_rrhh"), ""),
-                "Justificación": _texto_limpio(r.get("justificacion_hora_extras"), ""),
+                "Fecha": str(getattr(r, "fecha")),
+                "Primera marca": _texto_limpio(getattr(r, "primera_marca", ""), ""),
+                "Última marca": _texto_limpio(getattr(r, "ultima_marca", ""), ""),
+                "H. programadas": round(_a_float_seguro(getattr(r, "horas_programadas", 0.0), 0.0), 2),
+                "H. trabajadas": round(_a_float_seguro(getattr(r, "horas_trabajadas", 0.0), 0.0), 2),
+                "H. ordinarias": round(_a_float_seguro(getattr(r, "horas_ordinarias", 0.0), 0.0), 2),
+                "H. extras reales": round(_a_float_seguro(getattr(r, "horas_extras_reales", 0.0), 0.0), 2),
+                "H. extras en rango": round(_a_float_seguro(getattr(r, "horas_extras_calculadas", 0.0), 0.0), 2),
+                "Excedente": round(_a_float_seguro(getattr(r, "horas_extras_excedentes", 0.0), 0.0), 2),
+                "Estado RR. HH.": _texto_limpio(getattr(r, "estado_rrhh", ""), ""),
+                "Justificación": _texto_limpio(getattr(r, "justificacion_hora_extras", ""), ""),
             })
 
         filas.append({
@@ -264,7 +320,7 @@ def _render_paginacion_df(df: pd.DataFrame, state_key: str, page_size: int = PAG
     with c_prev:
         if st.button("◀", key=f"{state_key}_prev", disabled=(page <= 1), use_container_width=True):
             st.session_state[state_key] = page - 1
-            st.rerun()
+            st.rerun(scope="fragment") if hasattr(st, "rerun") else None
     with c_info:
         st.markdown(
             f"<div style='padding-top:6px; font-size:0.82rem; color:#475569;'>"
@@ -274,7 +330,98 @@ def _render_paginacion_df(df: pd.DataFrame, state_key: str, page_size: int = PAG
     with c_next:
         if st.button("▶", key=f"{state_key}_next", disabled=(page >= total_pages), use_container_width=True):
             st.session_state[state_key] = page + 1
-            st.rerun()
+            st.rerun(scope="fragment") if hasattr(st, "rerun") else None
+
+
+def _preparar_indices_asignaciones(
+    df_asig: pd.DataFrame,
+    horarios_por_turno: dict[int, list[dict]],
+    horarios_por_id: dict[int, dict],
+    base_defaults: dict,
+) -> tuple[dict[str, list], dict[int, list], dict[int, list]]:
+    """Pre-indexa asignaciones por PIN, cargo_id y departamento_id una sola vez."""
+    por_pin: dict[str, list] = {}
+    por_cargo: dict[int, list] = {}
+    por_depto: dict[int, list] = {}
+
+    if df_asig is None or df_asig.empty:
+        return por_pin, por_cargo, por_depto
+
+    for r in df_asig.to_dict(orient="records"):
+        ambito = str(r.get("ambito") or "").strip().upper()
+        v_desde = _a_date_seguro(r.get("vigente_desde"))
+        v_hasta = _a_date_seguro(r.get("vigente_hasta"))
+        prio_num = _a_int_seguro(r.get("prioridad"))
+        if prio_num is None:
+            prio_num = 10
+        asig_id_num = _a_int_seguro(r.get("id")) or 0
+
+        t_id = _a_int_seguro(r.get("turno_id"))
+        h_id = _a_int_seguro(r.get("horario_id"))
+
+        reg_id_val = _a_int_seguro(r.get("regla_id"))
+        if reg_id_val is None:
+            reg_id_val = base_defaults["regla_id"]
+
+        tipo_sem = _a_int_seguro(r.get("tipo_semana"))
+        if tipo_sem is None:
+            tipo_sem = base_defaults["tipo_semana"]
+
+        h_dia = _a_float_seguro(r.get("horas_diarias"), base_defaults["h_dia"])
+        h_sem = _a_float_seguro(r.get("horas_semanales"), base_defaults["h_sem"])
+        g_ent = _a_int_seguro(r.get("tolerancia_entrada_min"))
+        if g_ent is None:
+            g_ent = base_defaults["g_ent"]
+        g_sal = _a_int_seguro(r.get("tolerancia_salida_min"))
+        if g_sal is None:
+            g_sal = base_defaults["g_sal"]
+
+        desc_reg = _a_bool_seguro(r.get("descontar_receso_defecto"), base_defaults["desc_reg"])
+        max_d = _a_float_seguro(r.get("max_horas_extras_dia"), base_defaults["max_d"])
+        max_s = _a_float_seguro(r.get("max_horas_extras_sem"), base_defaults["max_s"])
+        max_q = _a_float_seguro(r.get("max_horas_extras_qui"), base_defaults["max_q"])
+        max_m = _a_float_seguro(r.get("max_horas_extras_mes"), base_defaults["max_m"])
+        nom_esq_base = r.get("turno_nombre") or r.get("regla_nombre") or base_defaults["label"]
+
+        item_prep = {
+            "v_desde": v_desde,
+            "v_hasta": v_hasta,
+            "prio_num": prio_num,
+            "asig_id_num": asig_id_num,
+            "t_id": t_id,
+            "h_id": h_id,
+            "reg_id_val": reg_id_val,
+            "tipo_sem": tipo_sem,
+            "h_dia": h_dia,
+            "h_sem": h_sem,
+            "g_ent": g_ent,
+            "g_sal": g_sal,
+            "desc_reg": desc_reg,
+            "max_d": max_d,
+            "max_s": max_s,
+            "max_q": max_q,
+            "max_m": max_m,
+            "nom_esq_base": nom_esq_base,
+        }
+
+        if ambito == "EMPLEADO":
+            cpin = _canon_pin(r.get("pin_empleado"))
+            if cpin:
+                por_pin.setdefault(cpin, []).append(((1, prio_num, asig_id_num), item_prep))
+        elif ambito == "CARGO":
+            cid = _a_int_seguro(r.get("cargo_id"))
+            if cid is not None:
+                por_cargo.setdefault(cid, []).append(((2, prio_num, asig_id_num), item_prep))
+        elif ambito == "DEPARTAMENTO":
+            did = _a_int_seguro(r.get("departamento_id"))
+            if did is not None:
+                por_depto.setdefault(did, []).append(((3, prio_num, asig_id_num), item_prep))
+
+    for bucket in (por_pin, por_cargo, por_depto):
+        for k in bucket:
+            bucket[k].sort(key=lambda x: x[0])
+
+    return por_pin, por_cargo, por_depto
 
 
 def calcular_horas_extras_con_topes(
@@ -294,7 +441,7 @@ def calcular_horas_extras_con_topes(
 
     df_marc = _run_query(
         """
-        SELECT pin_empleado, fecha_hora
+        SELECT DISTINCT pin_empleado, fecha_hora
         FROM marcaciones
         WHERE fecha_hora >= (%s::date)::timestamp
           AND fecha_hora < ((%s::date + interval '1 day'))::timestamp
@@ -308,12 +455,14 @@ def calcular_horas_extras_con_topes(
 
     df_emp = _run_query(
         """
-        SELECT e.pin, e.cedula, e.nombres, e.departamento_id, e.cargo_id, e.empacadora_id,
+        SELECT DISTINCT ON (e.pin)
+               e.pin, e.cedula, e.nombres, e.departamento_id, e.cargo_id, e.empacadora_id,
                d.nombre AS departamento, c.nombre AS cargo, emp.nombre AS hacienda
         FROM empleados e
         LEFT JOIN departamentos d ON e.departamento_id = d.id
         LEFT JOIN cargos c ON e.cargo_id = c.id
-        LEFT JOIN empacadoras emp ON e.empacadora_id = emp.id;
+        LEFT JOIN empacadoras emp ON e.empacadora_id = emp.id
+        ORDER BY e.pin, e.activo DESC NULLS LAST, e.id DESC NULLS LAST;
         """,
         fetch=True,
     )
@@ -368,17 +517,17 @@ def calcular_horas_extras_con_topes(
 
     if not df_reg_base.empty:
         rt = df_reg_base.iloc[0]
-        base_regla_id = int(rt["id"])
-        base_tipo_sem = int(rt["tipo_semana"])
-        base_h_dia = float(rt["horas_diarias"])
-        base_h_sem = float(rt["horas_semanales"])
-        base_gracia_ent = int(rt.get("tolerancia_entrada_min") or 0)
-        base_gracia_sal = int(rt.get("tolerancia_salida_min") or 0)
-        base_desc_rec = bool(rt.get("descontar_receso_defecto")) if pd.notna(rt.get("descontar_receso_defecto")) else True
-        base_max_d = float(rt.get("max_horas_extras_dia") or 4.0)
-        base_max_s = float(rt.get("max_horas_extras_sem") or 12.0)
-        base_max_q = float(rt.get("max_horas_extras_qui") or 24.0)
-        base_max_m = float(rt.get("max_horas_extras_mes") or 48.0)
+        base_regla_id = _a_int_seguro(rt.get("id"))
+        base_tipo_sem = _a_int_seguro(rt.get("tipo_semana")) or 5
+        base_h_dia = _a_float_seguro(rt.get("horas_diarias"), 8.0)
+        base_h_sem = _a_float_seguro(rt.get("horas_semanales"), 40.0)
+        base_gracia_ent = _a_int_seguro(rt.get("tolerancia_entrada_min")) or 0
+        base_gracia_sal = _a_int_seguro(rt.get("tolerancia_salida_min")) or 0
+        base_desc_rec = _a_bool_seguro(rt.get("descontar_receso_defecto"), True)
+        base_max_d = _a_float_seguro(rt.get("max_horas_extras_dia"), 4.0)
+        base_max_s = _a_float_seguro(rt.get("max_horas_extras_sem"), 12.0)
+        base_max_q = _a_float_seguro(rt.get("max_horas_extras_qui"), 24.0)
+        base_max_m = _a_float_seguro(rt.get("max_horas_extras_mes"), 48.0)
         base_label = f"{rt['nombre']} ({base_tipo_sem}d / {base_h_sem:g}h)"
     else:
         base_regla_id = None
@@ -394,89 +543,113 @@ def calcular_horas_extras_con_topes(
         base_max_m = 48.0
         base_label = f"{base_tipo_sem}d / {base_h_sem:g}h"
 
-    horarios_por_turno: dict[int, list[pd.Series]] = {}
+    base_defaults = {
+        "regla_id": base_regla_id,
+        "tipo_semana": base_tipo_sem,
+        "h_dia": base_h_dia,
+        "h_sem": base_h_sem,
+        "g_ent": base_gracia_ent,
+        "g_sal": base_gracia_sal,
+        "desc_reg": base_desc_rec,
+        "max_d": base_max_d,
+        "max_s": base_max_s,
+        "max_q": base_max_q,
+        "max_m": base_max_m,
+        "label": base_label,
+    }
+
+    horarios_por_turno: dict[int, list[dict]] = {}
     if not df_th.empty:
-        for _, r_th in df_th.iterrows():
-            horarios_por_turno.setdefault(int(r_th["turno_id"]), []).append(r_th)
+        for r_th in df_th.to_dict(orient="records"):
+            tid = _a_int_seguro(r_th.get("turno_id"))
+            if tid is not None:
+                horarios_por_turno.setdefault(tid, []).append(r_th)
 
-    horarios_por_id: dict[int, pd.Series] = {}
+    horarios_por_id: dict[int, dict] = {}
     if not df_hor_all.empty:
-        for _, r_h in df_hor_all.iterrows():
-            horarios_por_id[int(r_h["id"])] = r_h
+        for r_h in df_hor_all.to_dict(orient="records"):
+            hid = _a_int_seguro(r_h.get("id"))
+            if hid is not None:
+                horarios_por_id[hid] = r_h
 
-    emp_por_canon = {}
-    for _, er in df_emp.iterrows():
-        emp_por_canon[_canon_pin(er["pin"])] = er
+    emp_por_canon: dict[str, dict] = {}
+    if not df_emp.empty:
+        for er in df_emp.to_dict(orient="records"):
+            emp_por_canon[_canon_pin(er.get("pin"))] = er
 
-    def _resolver_esquema(er, f_dia: date):
-        pin_e = str(er["pin"])
-        dep_e = er.get("departamento_id")
-        car_e = er.get("cargo_id")
+    asig_por_pin, asig_por_cargo, asig_por_depto = _preparar_indices_asignaciones(
+        df_asig, horarios_por_turno, horarios_por_id, base_defaults
+    )
+    cache_esquema: dict[tuple[str, int | None, int | None, date], tuple] = {}
+
+    def _resolver_esquema(canon_p: str, dep_e: int | None, car_e: int | None, f_dia: date):
+        clave_c = (canon_p, dep_e, car_e, f_dia)
+        if clave_c in cache_esquema:
+            return cache_esquema[clave_c]
 
         candidatas = []
-        if not df_asig.empty:
-            for _, row_a in df_asig.iterrows():
-                v_desde = pd.to_datetime(row_a.get("vigente_desde")).date() if pd.notna(row_a.get("vigente_desde")) else None
-                v_hasta = pd.to_datetime(row_a.get("vigente_hasta")).date() if pd.notna(row_a.get("vigente_hasta")) else None
-                if v_desde and f_dia < v_desde:
+        for lista_cand in (
+            asig_por_pin.get(canon_p, []),
+            asig_por_cargo.get(car_e, []) if car_e is not None else [],
+            asig_por_depto.get(dep_e, []) if dep_e is not None else [],
+        ):
+            for orden_k, item in lista_cand:
+                if item["v_desde"] and f_dia < item["v_desde"]:
                     continue
-                if v_hasta and f_dia > v_hasta:
+                if item["v_hasta"] and f_dia > item["v_hasta"]:
                     continue
-
-                ambito = str(row_a.get("ambito") or "").upper()
-                aplica = False
-                rango_ambito = 9
-                if ambito == "EMPLEADO" and _canon_pin(row_a.get("pin_empleado")) == _canon_pin(pin_e):
-                    aplica = True
-                    rango_ambito = 1
-                elif ambito == "CARGO" and pd.notna(car_e) and pd.notna(row_a.get("cargo_id")) and int(row_a["cargo_id"]) == int(car_e):
-                    aplica = True
-                    rango_ambito = 2
-                elif ambito == "DEPARTAMENTO" and pd.notna(dep_e) and pd.notna(row_a.get("departamento_id")) and int(row_a["departamento_id"]) == int(dep_e):
-                    aplica = True
-                    rango_ambito = 3
-
-                if aplica:
-                    prio_num = int(row_a.get("prioridad") if pd.notna(row_a.get("prioridad")) else 10)
-                    candidatas.append(((rango_ambito, prio_num, int(row_a["id"])), row_a))
+                candidatas.append((orden_k, item))
 
         if candidatas:
-            candidatas.sort(key=lambda item: item[0])
+            candidatas.sort(key=lambda x: x[0])
             r0 = candidatas[0][1]
-            t_id = r0.get("turno_id")
-            h_id = r0.get("horario_id")
+            t_id = r0["t_id"]
+            h_id = r0["h_id"]
             hr_sel = None
-            if pd.notna(t_id):
-                hr_sel = _seleccionar_horario_para_fecha(horarios_por_turno.get(int(t_id), []), f_dia)
-            elif pd.notna(h_id) and int(h_id) in horarios_por_id:
-                hr_sel = horarios_por_id[int(h_id)]
+            if t_id is not None:
+                hr_sel = _seleccionar_horario_para_fecha(horarios_por_turno.get(t_id, []), f_dia)
+            elif h_id is not None and h_id in horarios_por_id:
+                hr_sel = horarios_por_id[h_id]
 
-            reg_id_val = int(r0["regla_id"]) if pd.notna(r0.get("regla_id")) else base_regla_id
-            t_sem = int(r0["tipo_semana"]) if pd.notna(r0.get("tipo_semana")) else base_tipo_sem
-            h_d = float(r0["horas_diarias"]) if pd.notna(r0.get("horas_diarias")) else base_h_dia
-            h_s = float(r0["horas_semanales"]) if pd.notna(r0.get("horas_semanales")) else base_h_sem
-            g_ent = int(r0["tolerancia_entrada_min"]) if pd.notna(r0.get("tolerancia_entrada_min")) else base_gracia_ent
-            g_sal = int(r0["tolerancia_salida_min"]) if pd.notna(r0.get("tolerancia_salida_min")) else base_gracia_sal
-            desc_reg = bool(r0["descontar_receso_defecto"]) if pd.notna(r0.get("descontar_receso_defecto")) else base_desc_rec
-
-            max_d = float(r0["max_horas_extras_dia"]) if pd.notna(r0.get("max_horas_extras_dia")) else base_max_d
-            max_s = float(r0["max_horas_extras_sem"]) if pd.notna(r0.get("max_horas_extras_sem")) else base_max_s
-            max_q = float(r0["max_horas_extras_qui"]) if pd.notna(r0.get("max_horas_extras_qui")) else base_max_q
-            max_m = float(r0["max_horas_extras_mes"]) if pd.notna(r0.get("max_horas_extras_mes")) else base_max_m
-
-            h_prog = duracion_programada_horario(hr_sel) if hr_sel is not None else h_d
-            nom_hr = f" [{hr_sel['codigo']}]" if hr_sel is not None and "codigo" in hr_sel else ""
-            nom_esq = r0.get("turno_nombre") or r0.get("regla_nombre") or base_label
-            return (
-                reg_id_val, t_sem, h_d, h_s, h_prog, g_ent, g_sal, desc_reg,
-                max_d, max_s, max_q, max_m, f"{str(nom_esq)}{nom_hr}", hr_sel
+            h_prog = duracion_programada_horario(hr_sel) if hr_sel is not None else r0["h_dia"]
+            nom_hr = f" [{hr_sel['codigo']}]" if hr_sel is not None and hr_sel.get("codigo") else ""
+            res_tupla = (
+                r0["reg_id_val"],
+                r0["tipo_sem"],
+                r0["h_dia"],
+                r0["h_sem"],
+                h_prog,
+                r0["g_ent"],
+                r0["g_sal"],
+                r0["desc_reg"],
+                r0["max_d"],
+                r0["max_s"],
+                r0["max_q"],
+                r0["max_m"],
+                f"{str(r0['nom_esq_base'])}{nom_hr}",
+                hr_sel,
             )
+            cache_esquema[clave_c] = res_tupla
+            return res_tupla
 
-        return (
-            base_regla_id, base_tipo_sem, base_h_dia, base_h_sem, base_h_dia,
-            base_gracia_ent, base_gracia_sal, base_desc_rec,
-            base_max_d, base_max_s, base_max_q, base_max_m, base_label, None
+        res_base = (
+            base_regla_id,
+            base_tipo_sem,
+            base_h_dia,
+            base_h_sem,
+            base_h_dia,
+            base_gracia_ent,
+            base_gracia_sal,
+            base_desc_rec,
+            base_max_d,
+            base_max_s,
+            base_max_q,
+            base_max_m,
+            base_label,
+            None,
         )
+        cache_esquema[clave_c] = res_base
+        return res_base
 
     df_marc["dt"] = pd.to_datetime(df_marc["fecha_hora"], errors="coerce")
     df_marc = df_marc.dropna(subset=["dt"])
@@ -491,10 +664,13 @@ def calcular_horas_extras_con_topes(
         if canon_p not in emp_por_canon:
             continue
         er = emp_por_canon[canon_p]
+        er_hac_id = _a_int_seguro(er.get("empacadora_id"))
+        er_dep_id = _a_int_seguro(er.get("departamento_id"))
+        er_car_id = _a_int_seguro(er.get("cargo_id"))
 
-        if empacadora_id is not None and (pd.isna(er.get("empacadora_id")) or int(er["empacadora_id"]) != int(empacadora_id)):
+        if empacadora_id is not None and er_hac_id != int(empacadora_id):
             continue
-        if departamento_id is not None and (pd.isna(er.get("departamento_id")) or int(er["departamento_id"]) != int(departamento_id)):
+        if departamento_id is not None and er_dep_id != int(departamento_id):
             continue
         if pin_busq_low:
             pin_str = str(er.get("pin") or "").lower()
@@ -510,26 +686,30 @@ def calcular_horas_extras_con_topes(
             if not coincide:
                 continue
 
-        fechas_emp = sorted(grp_emp["fecha"].unique())
-        for f_dia in fechas_emp:
+        # Agrupar marcas por fecha una sola vez para este empleado
+        marcas_por_fecha: dict[date, list[datetime]] = {}
+        for f_d, sub_f in grp_emp.groupby("fecha", sort=True):
+            marcas_por_fecha[f_d] = sorted(sub_f["dt"].tolist())
+
+        for f_dia in sorted(marcas_por_fecha.keys()):
             if not (fecha_ini <= f_dia <= fecha_fin):
                 continue
 
             (
                 reg_id_val, tipo_sem, h_dia_lim, h_sem_lim, h_prog, g_ent, g_sal, desc_reg,
                 max_d, max_s, max_q, max_m, esq_txt, hr_sel
-            ) = _resolver_esquema(er, f_dia)
+            ) = _resolver_esquema(canon_p, er_dep_id, er_car_id, f_dia)
 
-            marcas_dia = grp_emp[grp_emp["fecha"] == f_dia]["dt"].tolist()
+            marcas_dia = list(marcas_por_fecha[f_dia])
             if hr_sel is not None and bool(hr_sel.get("cruza_medianoche")) and len(marcas_dia) == 1:
                 dt_ent = marcas_dia[0]
-                marcas_sig = grp_emp[
-                    (grp_emp["fecha"] == (f_dia + timedelta(days=1)))
-                    & (grp_emp["dt"] > dt_ent)
-                    & (grp_emp["dt"] <= dt_ent + timedelta(hours=16))
-                ]["dt"].tolist()
-                if marcas_sig:
-                    marcas_dia.append(min(marcas_sig))
+                limite_noct = dt_ent + timedelta(hours=16)
+                candidatas_sig = [
+                    dt_s for dt_s in marcas_por_fecha.get(f_dia + timedelta(days=1), [])
+                    if dt_ent < dt_s <= limite_noct
+                ]
+                if candidatas_sig:
+                    marcas_dia.append(min(candidatas_sig))
 
             horas_efectivas, novedad, t_min_dt, t_max_dt = _ajustar_marcaciones_con_tolerancia_y_receso(
                 marcas_dt=marcas_dia,
@@ -584,20 +764,20 @@ def calcular_horas_extras_con_topes(
         acum_he_qui: dict[str, float] = {}
         acum_he_mes: dict[str, float] = {}
 
-        for _, row in grp_p.iterrows():
-            sem_k = str(row["semana_iso"])
-            qui_k = str(row["quincena"])
-            mes_k = str(row["mes"])
+        for row in grp_p.itertuples(index=False):
+            sem_k = str(getattr(row, "semana_iso"))
+            qui_k = str(getattr(row, "quincena"))
+            mes_k = str(getattr(row, "mes"))
 
-            h_trab = float(row["horas_trabajadas"])
-            h_prog_val = float(row["horas_programadas"] or row["horas_diarias_regla"])
-            h_dia_lim = min(float(row["horas_diarias_regla"]), h_prog_val)
-            h_sem_lim = float(row["horas_semanales_regla"])
+            h_trab = float(getattr(row, "horas_trabajadas"))
+            h_prog_val = float(getattr(row, "horas_programadas") or getattr(row, "horas_diarias_regla"))
+            h_dia_lim = min(float(getattr(row, "horas_diarias_regla")), h_prog_val)
+            h_sem_lim = float(getattr(row, "horas_semanales_regla"))
 
-            max_d = float(row["max_he_dia"])
-            max_s = float(row["max_he_sem"])
-            max_q = float(row["max_he_qui"])
-            max_m = float(row["max_he_mes"])
+            max_d = float(getattr(row, "max_he_dia"))
+            max_s = float(getattr(row, "max_he_sem"))
+            max_q = float(getattr(row, "max_he_qui"))
+            max_m = float(getattr(row, "max_he_mes"))
 
             usado_ord_sem = acum_ord_sem.get(sem_k, 0.0)
             restante_ord_sem = max(0.0, h_sem_lim - usado_ord_sem)
@@ -666,20 +846,21 @@ def calcular_horas_extras_con_topes(
     )
     just_map: dict[tuple[str, date], tuple[str, str]] = {}
     if not df_guardados.empty:
-        for _, rg in df_guardados.iterrows():
-            f_g = pd.to_datetime(rg["fecha"]).date()
-            just_map[(str(rg["pin_empleado"]), f_g)] = (
-                _texto_limpio(rg.get("justificacion_hora_extras"), ""),
-                _texto_limpio(rg.get("estado_rrhh"), ""),
-            )
+        for rg in df_guardados.to_dict(orient="records"):
+            f_g = _a_date_seguro(rg.get("fecha"))
+            if f_g is not None:
+                just_map[(str(rg.get("pin_empleado") or ""), f_g)] = (
+                    _texto_limpio(rg.get("justificacion_hora_extras"), ""),
+                    _texto_limpio(rg.get("estado_rrhh"), ""),
+                )
 
     just_col = []
-    for idx_r, row in df_res.iterrows():
-        key_fg = (str(row["pin"]), row["fecha"])
+    for idx_r, row in enumerate(df_res.itertuples(index=False)):
+        key_fg = (str(getattr(row, "pin")), getattr(row, "fecha"))
         if key_fg in just_map:
             just_txt, est_bd = just_map[key_fg]
             just_col.append(just_txt)
-            if est_bd == "REVISADO_RRHH" and float(row["horas_extras_excedentes"]) > 0:
+            if est_bd == "REVISADO_RRHH" and float(getattr(row, "horas_extras_excedentes")) > 0:
                 df_res.at[idx_r, "estado_rrhh"] = "REVISADO_RRHH"
         else:
             just_col.append("")
@@ -689,7 +870,6 @@ def calcular_horas_extras_con_topes(
 
 
 def _construir_reporte_condensado(df_calc: pd.DataFrame) -> pd.DataFrame:
-    """Genera 1 fila por empleado con totales de horas normales, extras reales, extras dentro del rango y excedentes."""
     filas = []
     for _, grp in df_calc.groupby(["pin", "colaborador"], sort=False, dropna=False):
         pin_v = _texto_limpio(grp["pin"].iloc[0], "")
@@ -725,14 +905,8 @@ def _construir_reporte_condensado(df_calc: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(filas)
 
 
+@_fragmento_o_funcion
 def _render_reporte_detallado(df_calc: pd.DataFrame):
-    """
-    Renderiza por empleado:
-      - Membrete horizontal superior con Nombre, Cédula, Departamento, Cargo y Esquema.
-      - Tabla limpia de días trabajados (sin repetir datos del membrete).
-      - Totales del empleado (horas diarias normales trabajadas, horas extras reales,
-        horas extras dentro del rango y excedentes).
-    """
     grupos = [grp for _, grp in df_calc.groupby(["pin", "colaborador"], sort=False, dropna=False)]
     total_emp = len(grupos)
     per_page = 5
@@ -790,7 +964,7 @@ def _render_reporte_detallado(df_calc: pd.DataFrame):
         with c_prev:
             if st.button("◀", key="he_det_emp_prev", disabled=(page <= 1), use_container_width=True):
                 st.session_state["he_det_emp_page"] = page - 1
-                st.rerun()
+                st.rerun(scope="fragment") if hasattr(st, "rerun") else None
         with c_info:
             st.markdown(
                 f"<div style='padding-top:6px; font-size:0.82rem; color:#475569;'>"
@@ -800,64 +974,82 @@ def _render_reporte_detallado(df_calc: pd.DataFrame):
         with c_next:
             if st.button("▶", key="he_det_emp_next", disabled=(page >= total_pages), use_container_width=True):
                 st.session_state["he_det_emp_page"] = page + 1
-                st.rerun()
+                st.rerun(scope="fragment") if hasattr(st, "rerun") else None
+
+
+@_fragmento_o_funcion
+def _render_tab_paginada_he(
+    df: pd.DataFrame,
+    titulo: str,
+    nombre_base_excel: str,
+    hoja_excel: str,
+    key_btn_excel: str,
+    state_key_page: str,
+):
+    h_col, d_col = st.columns([4.0, 1.3])
+    h_col.markdown(titulo)
+    with d_col:
+        _boton_descarga_excel(
+            df=df,
+            nombre_base=nombre_base_excel,
+            hoja=hoja_excel,
+            key_btn=key_btn_excel,
+        )
+    _render_paginacion_df(df, state_key=state_key_page, page_size=PAGE_SIZE)
 
 
 def _persistir_lote_calculo(df_calc: pd.DataFrame, resp_rrhh: str = "RR. HH.") -> int:
-    """Guarda o actualiza en rrhh_calculo_horas_extras todos los registros calculados."""
     if df_calc is None or df_calc.empty:
         return 0
     conn = get_conn()
     cur = conn.cursor()
-    guardados = 0
+    resp_limpio = resp_rrhh.strip() or "RR. HH."
+    sql_upsert = """
+        INSERT INTO rrhh_calculo_horas_extras (
+            pin_empleado, fecha, periodo_tipo, regla_id,
+            horas_extras_reales, horas_extras_calculadas, horas_extras_excedentes,
+            tope_aplicado, estado_rrhh, justificacion_hora_extras, revisado_por
+        )
+        VALUES (%s, %s, 'DIARIO', %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (pin_empleado, fecha, periodo_tipo)
+        DO UPDATE SET
+            regla_id = EXCLUDED.regla_id,
+            horas_extras_reales = EXCLUDED.horas_extras_reales,
+            horas_extras_calculadas = EXCLUDED.horas_extras_calculadas,
+            horas_extras_excedentes = EXCLUDED.horas_extras_excedentes,
+            tope_aplicado = EXCLUDED.tope_aplicado,
+            estado_rrhh = CASE
+                WHEN rrhh_calculo_horas_extras.estado_rrhh = 'REVISADO_RRHH'
+                     AND EXCLUDED.horas_extras_excedentes > 0
+                THEN 'REVISADO_RRHH'
+                ELSE EXCLUDED.estado_rrhh
+            END,
+            justificacion_hora_extras = CASE
+                WHEN COALESCE(TRIM(EXCLUDED.justificacion_hora_extras), '') <> ''
+                THEN EXCLUDED.justificacion_hora_extras
+                ELSE rrhh_calculo_horas_extras.justificacion_hora_extras
+            END,
+            revisado_por = COALESCE(EXCLUDED.revisado_por, rrhh_calculo_horas_extras.revisado_por);
+    """
     try:
-        for _, r in df_calc.iterrows():
-            just_actual = _texto_limpio(r.get("justificacion_hora_extras"), "")
-            estado_act = _texto_limpio(r.get("estado_rrhh"), "APROBADO")
-            cur.execute(
-                """
-                INSERT INTO rrhh_calculo_horas_extras (
-                    pin_empleado, fecha, periodo_tipo, regla_id,
-                    horas_extras_reales, horas_extras_calculadas, horas_extras_excedentes,
-                    tope_aplicado, estado_rrhh, justificacion_hora_extras, revisado_por
-                )
-                VALUES (%s, %s, 'DIARIO', %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (pin_empleado, fecha, periodo_tipo)
-                DO UPDATE SET
-                    regla_id = EXCLUDED.regla_id,
-                    horas_extras_reales = EXCLUDED.horas_extras_reales,
-                    horas_extras_calculadas = EXCLUDED.horas_extras_calculadas,
-                    horas_extras_excedentes = EXCLUDED.horas_extras_excedentes,
-                    tope_aplicado = EXCLUDED.tope_aplicado,
-                    estado_rrhh = CASE
-                        WHEN rrhh_calculo_horas_extras.estado_rrhh = 'REVISADO_RRHH'
-                             AND EXCLUDED.horas_extras_excedentes > 0
-                        THEN 'REVISADO_RRHH'
-                        ELSE EXCLUDED.estado_rrhh
-                    END,
-                    justificacion_hora_extras = CASE
-                        WHEN COALESCE(TRIM(EXCLUDED.justificacion_hora_extras), '') <> ''
-                        THEN EXCLUDED.justificacion_hora_extras
-                        ELSE rrhh_calculo_horas_extras.justificacion_hora_extras
-                    END,
-                    revisado_por = COALESCE(EXCLUDED.revisado_por, rrhh_calculo_horas_extras.revisado_por);
-                """,
-                (
-                    str(r["pin"]),
-                    r["fecha"],
-                    int(r["regla_id"]) if pd.notna(r.get("regla_id")) else None,
-                    float(r["horas_extras_reales"]),
-                    float(r["horas_extras_calculadas"]),
-                    float(r["horas_extras_excedentes"]),
-                    float(r["tope_he_aplicado"]),
-                    estado_act,
-                    just_actual,
-                    resp_rrhh.strip() or "RR. HH.",
-                ),
-            )
-            guardados += 1
+        parametros = []
+        for r in df_calc.to_dict(orient="records"):
+            parametros.append((
+                str(r.get("pin") or ""),
+                r.get("fecha"),
+                _a_int_seguro(r.get("regla_id")),
+                float(r.get("horas_extras_reales") or 0.0),
+                float(r.get("horas_extras_calculadas") or 0.0),
+                float(r.get("horas_extras_excedentes") or 0.0),
+                float(r.get("tope_he_aplicado") or 0.0),
+                _texto_limpio(r.get("estado_rrhh"), "APROBADO"),
+                _texto_limpio(r.get("justificacion_hora_extras"), ""),
+                resp_limpio,
+            ))
+        if parametros:
+            cur.executemany(sql_upsert, parametros)
         conn.commit()
-        return guardados
+        return len(parametros)
     except Exception:
         conn.rollback()
         raise
@@ -881,14 +1073,14 @@ def render_horas_extras():
 
     hac_opts = {"Todas": None}
     if not df_hac.empty:
-        for _, rh in df_hac.iterrows():
-            hac_opts[f"[{rh['codigo']}] {rh['nombre']}"] = int(rh["id"])
+        for rh in df_hac.to_dict(orient="records"):
+            hac_opts[f"[{rh['codigo']}] {rh['nombre']}"] = _a_int_seguro(rh.get("id"))
     hac_sel = f3.selectbox("Hacienda", list(hac_opts.keys()), key="he_hac_sel")
 
     dep_opts = {"Todos": None}
     if not df_dep_f.empty:
-        for _, rd in df_dep_f.iterrows():
-            dep_opts[str(rd["nombre"])] = int(rd["id"])
+        for rd in df_dep_f.to_dict(orient="records"):
+            dep_opts[str(rd["nombre"])] = _a_int_seguro(rd.get("id"))
     dep_sel = f4.selectbox("Departamento", list(dep_opts.keys()), key="he_dep_sel")
 
     pin_busq = f5.text_input("PIN / Colaborador", key="he_pin_busq").strip()
@@ -901,15 +1093,24 @@ def render_horas_extras():
         return
 
     filtros_actuales = (f_ini, f_fin, hac_opts[hac_sel], dep_opts[dep_sel], pin_busq)
-    if btn_calcular or "he_df_calculado" not in st.session_state or st.session_state.get("he_filtros_calculados") != filtros_actuales:
-        st.session_state["he_df_calculado"] = calcular_horas_extras_con_topes(
-            fecha_ini=f_ini,
-            fecha_fin=f_fin,
-            empacadora_id=hac_opts[hac_sel],
-            departamento_id=dep_opts[dep_sel],
-            pin_filtro=pin_busq,
-        )
-        st.session_state["he_filtros_calculados"] = filtros_actuales
+
+    if btn_calcular or "he_df_calculado" not in st.session_state:
+        with st.spinner("Calculando jornada y topes de horas extras..."):
+            st.session_state["he_df_calculado"] = calcular_horas_extras_con_topes(
+                fecha_ini=f_ini,
+                fecha_fin=f_fin,
+                empacadora_id=hac_opts[hac_sel],
+                departamento_id=dep_opts[dep_sel],
+                pin_filtro=pin_busq,
+            )
+            st.session_state["he_filtros_calculados"] = filtros_actuales
+            st.session_state["he_gen_page"] = 1
+            st.session_state["he_cond_page"] = 1
+            st.session_state["he_det_emp_page"] = 1
+
+    filtros_activos = st.session_state.get("he_filtros_calculados", filtros_actuales)
+    if filtros_activos != filtros_actuales:
+        st.info("Los filtros han cambiado. Pulsa **Calcular** para actualizar los resultados con el nuevo criterio.")
 
     df_calc = st.session_state.get("he_df_calculado", pd.DataFrame())
 
@@ -946,29 +1147,25 @@ def render_horas_extras():
         ])
 
         with tab_gen:
-            h_col, d_col = st.columns([4.0, 1.3])
-            h_col.markdown("#### Reporte General (Detalle completo por fila)")
-            with d_col:
-                _boton_descarga_excel(
-                    df=df_base_rep,
-                    nombre_base=f"reporte_general_he_{f_ini}_{f_fin}",
-                    hoja="Reporte General",
-                    key_btn="btn_dl_excel_gen",
-                )
-            _render_paginacion_df(df_base_rep, state_key="he_gen_page", page_size=PAGE_SIZE)
+            _render_tab_paginada_he(
+                df=df_base_rep,
+                titulo="#### Reporte General (Detalle completo por fila)",
+                nombre_base_excel=f"reporte_general_he_{filtros_activos[0]}_{filtros_activos[1]}",
+                hoja_excel="Reporte General",
+                key_btn_excel="btn_dl_excel_gen",
+                state_key_page="he_gen_page",
+            )
 
         with tab_cond:
-            h_col, d_col = st.columns([4.0, 1.3])
-            h_col.markdown("#### Reporte Condensado (1 fila por empleado con totales)")
             df_cond = _construir_reporte_condensado(df_base_rep)
-            with d_col:
-                _boton_descarga_excel(
-                    df=df_cond,
-                    nombre_base=f"reporte_condensado_he_{f_ini}_{f_fin}",
-                    hoja="Reporte Condensado",
-                    key_btn="btn_dl_excel_cond",
-                )
-            _render_paginacion_df(df_cond, state_key="he_cond_page", page_size=PAGE_SIZE)
+            _render_tab_paginada_he(
+                df=df_cond,
+                titulo="#### Reporte Condensado (1 fila por empleado con totales)",
+                nombre_base_excel=f"reporte_condensado_he_{filtros_activos[0]}_{filtros_activos[1]}",
+                hoja_excel="Reporte Condensado",
+                key_btn_excel="btn_dl_excel_cond",
+                state_key_page="he_cond_page",
+            )
 
         with tab_det:
             h_col, d_col = st.columns([4.0, 1.3])
@@ -977,7 +1174,7 @@ def render_horas_extras():
             with d_col:
                 _boton_descarga_excel(
                     df=df_det_exp,
-                    nombre_base=f"reporte_detallado_he_{f_ini}_{f_fin}",
+                    nombre_base=f"reporte_detallado_he_{filtros_activos[0]}_{filtros_activos[1]}",
                     hoja="Reporte Detallado",
                     key_btn="btn_dl_excel_det",
                 )
@@ -1000,11 +1197,11 @@ def render_horas_extras():
     if st.session_state.get("he_mostrar_excedente", False):
         def _refrescar_calculo():
             st.session_state["he_df_calculado"] = calcular_horas_extras_con_topes(
-                fecha_ini=f_ini,
-                fecha_fin=f_fin,
-                empacadora_id=hac_opts[hac_sel],
-                departamento_id=dep_opts[dep_sel],
-                pin_filtro=pin_busq,
+                fecha_ini=filtros_activos[0],
+                fecha_fin=filtros_activos[1],
+                empacadora_id=filtros_activos[2],
+                departamento_id=filtros_activos[3],
+                pin_filtro=filtros_activos[4],
             )
 
         with st.container(border=True):

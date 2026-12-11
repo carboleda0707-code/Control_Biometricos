@@ -7,16 +7,87 @@ import streamlit as st
 from db import get_conn
 from excel_engine import generar_excel_reporte_df
 
-PAGE_SIZE = 20
+PAGE_SIZE = 10
 MAX_DIAS_RANGO = 31
 
 MODOS_RRHH_MANUAL = {
     "Faltas (sin entrada ni salida)": "faltas",
-    "Marcaron entrada": "con_entrada",
-    "Marcaron salida": "con_salida",
+    "Asistencia (entrada y salida en el mismo día)": "asistencia",
     "No marcaron entrada (sin entrada y con salida)": "sin_entrada",
     "No marcaron salida (con entrada y sin salida)": "sin_salida",
 }
+
+
+def _aplicar_estilo_compacto_rrhh() -> None:
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stVerticalBlock"] {
+            gap: 0.25rem !important;
+        }
+        div[data-testid="element-container"]:has(div[data-testid="stDataFrame"]),
+        div[data-testid="stDataFrame"],
+        div[data-testid="stDataFrame"] > div {
+            margin-top: 0px !important;
+            margin-bottom: 2px !important;
+            padding-top: 0px !important;
+        }
+        .rep-toolbar-spacer {
+            height: 0.95rem !important;
+            margin: 0 !important;
+            padding: 0 !important;
+        }
+
+        div[data-testid="stSelectbox"] label,
+        div[data-testid="stTextInput"] label,
+        div[data-testid="stDateInput"] label {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            font-size: 0.68rem !important;
+            line-height: 1.05 !important;
+            margin-bottom: 1px !important;
+        }
+        div[data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+        div[data-testid="stTextInput"] input,
+        div[data-testid="stDateInput"] input {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            min-height: 27px !important;
+            height: 27px !important;
+            font-size: 0.72rem !important;
+            padding-top: 1px !important;
+            padding-bottom: 1px !important;
+        }
+
+        div[data-testid="stDataFrame"] [role="gridcell"],
+        div[data-testid="stDataFrame"] [role="columnheader"],
+        table, th, td {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            font-size: 0.72rem !important;
+            line-height: 1.08 !important;
+        }
+        th {
+            padding: 3px 6px !important;
+        }
+        td {
+            padding: 2px 6px !important;
+        }
+
+        div[data-testid="stButton"] > button,
+        div[data-testid="stDownloadButton"] > button {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            min-height: 27px !important;
+            height: 27px !important;
+            font-size: 0.72rem !important;
+            padding: 1px 8px !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _fragmento_o_funcion(func):
+    frag = getattr(st, "fragment", None)
+    return frag(func) if callable(frag) else func
 
 
 def _ejecutar_sql(sql: str, params: tuple | list | None = None) -> pd.DataFrame:
@@ -108,7 +179,7 @@ def _cargar_catalogos_rrhh() -> dict:
                 """
             )
             if not df_t.empty:
-                for _, r in df_t.iterrows():
+                for r in df_t.to_dict(orient="records"):
                     _registrar_area(
                         mapa_hac,
                         todas_set,
@@ -130,7 +201,7 @@ def _cargar_catalogos_rrhh() -> dict:
             """
         )
         if not df_ab.empty:
-            for _, r in df_ab.iterrows():
+            for r in df_ab.to_dict(orient="records"):
                 _registrar_area(
                     mapa_hac,
                     todas_set,
@@ -191,7 +262,7 @@ def _selector_hacienda(
         return "", None
 
     opts: dict[str, int | None] = {}
-    for _, r in df_haciendas.iterrows():
+    for r in df_haciendas.to_dict(orient="records"):
         opts[f"[{r['codigo']}] {r['nombre']}"] = int(r["id"])
     opts[todas_label] = None
 
@@ -309,7 +380,7 @@ def _render_descarga_excel(
         )
     with c_info:
         st.markdown(
-            f"<div style='padding-top:6px; font-size:0.82rem;'>"
+            f"<div style='padding-top:4px; font-size:0.74rem;'>"
             f"<strong>Total de registros:</strong> {total_registros}</div>",
             unsafe_allow_html=True,
         )
@@ -344,22 +415,48 @@ def _render_paginacion(
     with c_prev:
         if st.button("◀", key=f"{state_key}_prev", disabled=(pagina <= 1), use_container_width=True):
             st.session_state[state_key] = pagina - 1
-            st.rerun()
+            st.rerun(scope="fragment") if hasattr(st, "rerun") else None
     with c_info:
         st.markdown(
-            f"<div style='padding-top:6px; font-size:0.82rem; color:#475569;'>"
+            f"<div style='padding-top:4px; font-size:0.74rem; color:#475569;'>"
             f"{inicio + 1}–{min(fin, total)} / {total} | {pagina} / {total_paginas}</div>",
             unsafe_allow_html=True,
         )
     with c_next:
         if st.button("▶", key=f"{state_key}_next", disabled=(pagina >= total_paginas), use_container_width=True):
             st.session_state[state_key] = pagina + 1
-            st.rerun()
+            st.rerun(scope="fragment") if hasattr(st, "rerun") else None
     with c_tot:
         st.markdown(
-            f"<div style='padding-top:6px; font-size:0.82rem;'><strong>Total:</strong> {total}</div>",
+            f"<div style='padding-top:4px; font-size:0.74rem;'><strong>Total:</strong> {total}</div>",
             unsafe_allow_html=True,
         )
+
+
+@_fragmento_o_funcion
+def _render_bloque_listado_rrhh(
+    df_res: pd.DataFrame,
+    cols_cfg: dict[str, str],
+    nombre_base_excel: str,
+) -> None:
+    if df_res is None or df_res.empty:
+        st.info("No se encontraron registros de RRHH para los filtros seleccionados.")
+        return
+
+    _render_paginacion(
+        df_res,
+        state_key="rrhh_m_page",
+        column_config=cols_cfg,
+        page_size=PAGE_SIZE,
+    )
+    _render_descarga_excel(
+        df_res,
+        nombre_base=nombre_base_excel,
+        titulo_hoja="Reporte_RRHH",
+        column_labels=cols_cfg,
+        key_prefix="rrhh_m_xlsx",
+        total_registros=len(df_res),
+    )
 
 
 def _construir_sql_rrhh(
@@ -378,8 +475,7 @@ def _construir_sql_rrhh(
     """
     Construye la consulta RRHH según reglas/turnos vigentes del empleado:
     - faltas: sin entrada ni salida en días con turno/regla vigente.
-    - con_entrada: tiene marcación de entrada (indistinto de salida).
-    - con_salida: tiene marcación de salida (indistinto de entrada).
+    - asistencia: entrada y salida en el mismo día, evaluando turno y regla vigente cuando aplique.
     - sin_entrada: campo Entrada vacío y campo Salida con marcación.
     - sin_salida: campo Entrada con marcación y campo Salida vacío.
     """
@@ -406,24 +502,32 @@ def _construir_sql_rrhh(
         if area_filtro and area_filtro != todas_areas_label:
             filtros_emp.append(
                 """
-                EXISTS (
-                    SELECT 1
-                    FROM empleado_haciendas eh_a
-                    WHERE eh_a.pin_empleado = emp.pin
-                      AND UPPER(TRIM(COALESCE(eh_a.area_autorizada, ''))) = UPPER(TRIM(%s::text))
-                      AND (%s::int IS NULL OR eh_a.empacadora_id = %s::int)
+                (
+                    EXISTS (
+                        SELECT 1
+                        FROM empleado_haciendas eh_a
+                        WHERE eh_a.pin_empleado = emp.pin
+                          AND UPPER(TRIM(COALESCE(eh_a.area_autorizada, ''))) = UPPER(TRIM(%s::text))
+                          AND (%s::int IS NULL OR eh_a.empacadora_id = %s::int)
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM dispositivos d_a
+                        WHERE UPPER(TRIM(COALESCE(d_a.rol, ''))) = UPPER(TRIM(%s::text))
+                          AND (%s::int IS NULL OR d_a.empacadora_id = %s::int)
+                    )
                 )
                 """
             )
-            params_emp.extend([str(area_filtro), hac_id, hac_id])
+            params_emp.extend([str(area_filtro), hac_id, hac_id, str(area_filtro), hac_id, hac_id])
 
         if departamento and departamento != todos_deptos_label:
-            filtros_emp.append("UPPER(COALESCE(dept.nombre, '')) = UPPER(%s::text)")
-            params_emp.append(str(departamento))
+            filtros_emp.append("UPPER(TRIM(COALESCE(dept.nombre, ''))) = UPPER(%s::text)")
+            params_emp.append(str(departamento).strip())
 
         if cargo and cargo != todos_cargos_label:
-            filtros_emp.append("UPPER(COALESCE(cg.nombre, '')) = UPPER(%s::text)")
-            params_emp.append(str(cargo))
+            filtros_emp.append("UPPER(TRIM(COALESCE(cg.nombre, ''))) = UPPER(%s::text)")
+            params_emp.append(str(cargo).strip())
 
         if cedula_pin and cedula_pin.strip():
             termino = f"%{cedula_pin.strip()}%"
@@ -432,20 +536,38 @@ def _construir_sql_rrhh(
                 (
                     TRIM(COALESCE(emp.pin, '')) ILIKE %s::text
                     OR TRIM(COALESCE(emp.cedula, '')) ILIKE %s::text
+                    OR TRIM(COALESCE(emp.nombres, '')) ILIKE %s::text
                 )
                 """
             )
-            params_emp.extend([termino, termino])
-
-        conds_m = ["m.fecha_hora::date = f.fecha"]
-        params_m: list = []
-        if hac_id is not None:
-            conds_m.append("COALESCE(d.empacadora_id, emp.empacadora_id) = %s::int")
-            params_m.append(int(hac_id))
+            params_emp.extend([termino, termino, termino])
 
         sql = f"""
             WITH rango_dias AS (
                 SELECT generate_series(%s::date, %s::date, interval '1 day')::date AS fecha
+            ),
+            empleados_unicos AS (
+                SELECT DISTINCT ON (pin)
+                    pin, cedula, nombres, departamento_id, cargo_id, empacadora_id, activo
+                FROM empleados
+                ORDER BY pin, activo DESC NULLS LAST, id DESC NULLS LAST
+            ),
+            dispositivos_unicos AS (
+                SELECT DISTINCT ON (sn)
+                    sn, rol, empacadora_id
+                FROM dispositivos
+                ORDER BY sn, id DESC NULLS LAST
+            ),
+            marcas_dia_pin AS (
+                SELECT DISTINCT
+                    m.fecha_hora::date AS fecha,
+                    fn_resolver_empleado_pin(m.pin_empleado) AS pin_resuelto
+                FROM marcaciones m
+                LEFT JOIN dispositivos_unicos d ON m.sn_dispositivo = d.sn
+                LEFT JOIN empleados_unicos emp ON emp.pin = fn_resolver_empleado_pin(m.pin_empleado)
+                WHERE m.fecha_hora >= (%s::date)::timestamp
+                  AND m.fecha_hora < ((%s::date + interval '1 day'))::timestamp
+                  {"AND COALESCE(d.empacadora_id, emp.empacadora_id) = %s::int" if hac_id is not None else ""}
             ),
             base_faltas AS (
                 SELECT
@@ -461,7 +583,7 @@ def _construir_sql_rrhh(
                     '' AS salida,
                     (reg.hora_entrada IS NOT NULL OR reg.hora_salida IS NOT NULL OR reg.nombre_turno IS NOT NULL) AS tiene_regla
                 FROM rango_dias f
-                CROSS JOIN empleados emp
+                CROSS JOIN empleados_unicos emp
                 LEFT JOIN departamentos dept ON emp.departamento_id = dept.id
                 LEFT JOIN cargos cg ON emp.cargo_id = cg.id
                 LEFT JOIN empacadoras emp_d ON emp.empacadora_id = emp_d.id
@@ -485,7 +607,7 @@ def _construir_sql_rrhh(
                 ) eh_area ON TRUE
                 LEFT JOIN LATERAL (
                     SELECT d2.rol
-                    FROM dispositivos d2
+                    FROM dispositivos_unicos d2
                     WHERE (%s::int IS NULL OR d2.empacadora_id = %s::int)
                       AND d2.rol IS NOT NULL
                     ORDER BY d2.sn ASC
@@ -549,13 +671,12 @@ def _construir_sql_rrhh(
                 WHERE {" AND ".join(filtros_emp)}
                   AND NOT EXISTS (
                       SELECT 1
-                      FROM marcaciones m
-                      LEFT JOIN dispositivos d ON m.sn_dispositivo = d.sn
-                      WHERE fn_resolver_empleado_pin(m.pin_empleado) = emp.pin
-                        AND {" AND ".join(conds_m)}
+                      FROM marcas_dia_pin md
+                      WHERE md.fecha = f.fecha
+                        AND md.pin_resuelto = emp.pin
                   )
             )
-            SELECT
+            SELECT DISTINCT
                 fecha,
                 cedula,
                 empleado,
@@ -569,11 +690,13 @@ def _construir_sql_rrhh(
             FROM base_faltas
             WHERE (NOT EXISTS (SELECT 1 FROM rrhh_asignaciones a_chk WHERE a_chk.activo = TRUE))
                OR tiene_regla = TRUE
-            ORDER BY fecha ASC, empleado ASC;
+            ORDER BY fecha ASC, empleado ASC, cedula ASC;
         """
+        params_marcas = [f_desde, f_hasta] + ([int(hac_id)] if hac_id is not None else [])
         params_sel = [
             f_desde,
             f_hasta,
+            *params_marcas,
             hac_id,
             hac_id,
             hac_id,
@@ -582,7 +705,7 @@ def _construir_sql_rrhh(
             hac_id,
             hac_id,
         ]
-        return sql, tuple(params_sel + params_emp + params_m)
+        return sql, tuple(params_sel + params_emp)
 
     conds_m = [
         "m.fecha_hora >= (%s::date)::timestamp",
@@ -594,13 +717,17 @@ def _construir_sql_rrhh(
         conds_m.append(
             """
             (
-                (e.pin IS NOT NULL AND EXISTS (
-                    SELECT 1
-                    FROM empleado_haciendas eh_f
-                    WHERE eh_f.pin_empleado = e.pin
-                      AND eh_f.empacadora_id = %s::int
-                ))
-                OR (e.pin IS NULL AND d.empacadora_id = %s::int)
+                d.empacadora_id = %s::int
+                OR (
+                    d.empacadora_id IS NULL
+                    AND e.pin IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1
+                        FROM empleado_haciendas eh_f
+                        WHERE eh_f.pin_empleado = e.pin
+                          AND eh_f.empacadora_id = %s::int
+                    )
+                )
             )
             """
         )
@@ -611,81 +738,112 @@ def _construir_sql_rrhh(
             conds_m.append(
                 """
                 (
-                    (e.pin IS NOT NULL AND EXISTS (
-                        SELECT 1
-                        FROM empleado_haciendas eh_a
-                        WHERE eh_a.pin_empleado = e.pin
-                          AND eh_a.empacadora_id = %s::int
-                          AND UPPER(TRIM(COALESCE(eh_a.area_autorizada, ''))) = UPPER(TRIM(%s::text))
-                    ))
-                    OR (e.pin IS NULL AND d.empacadora_id = %s::int AND UPPER(TRIM(COALESCE(d.rol, ''))) = UPPER(TRIM(%s::text)))
+                    UPPER(TRIM(COALESCE(d.rol, ''))) = UPPER(TRIM(%s::text))
+                    OR (
+                        e.pin IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1
+                            FROM empleado_haciendas eh_a
+                            WHERE eh_a.pin_empleado = e.pin
+                              AND eh_a.empacadora_id = %s::int
+                              AND UPPER(TRIM(COALESCE(eh_a.area_autorizada, ''))) = UPPER(TRIM(%s::text))
+                        )
+                    )
                 )
                 """
             )
-            params_m.extend([int(hac_id), str(area_filtro), int(hac_id), str(area_filtro)])
+            params_m.extend([str(area_filtro), int(hac_id), str(area_filtro)])
         else:
             conds_m.append(
                 """
                 (
-                    (e.pin IS NOT NULL AND EXISTS (
-                        SELECT 1
-                        FROM empleado_haciendas eh_a
-                        WHERE eh_a.pin_empleado = e.pin
-                          AND UPPER(TRIM(COALESCE(eh_a.area_autorizada, ''))) = UPPER(TRIM(%s::text))
-                    ))
-                    OR (e.pin IS NULL AND UPPER(TRIM(COALESCE(d.rol, ''))) = UPPER(TRIM(%s::text)))
+                    UPPER(TRIM(COALESCE(d.rol, ''))) = UPPER(TRIM(%s::text))
+                    OR (
+                        e.pin IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1
+                            FROM empleado_haciendas eh_a
+                            WHERE eh_a.pin_empleado = e.pin
+                              AND UPPER(TRIM(COALESCE(eh_a.area_autorizada, ''))) = UPPER(TRIM(%s::text))
+                        )
+                    )
                 )
                 """
             )
             params_m.extend([str(area_filtro), str(area_filtro)])
 
     if departamento and departamento != todos_deptos_label:
-        conds_m.append("UPPER(COALESCE(dept.nombre, '')) = UPPER(%s::text)")
-        params_m.append(str(departamento))
+        conds_m.append("UPPER(TRIM(COALESCE(dept.nombre, ''))) = UPPER(%s::text)")
+        params_m.append(str(departamento).strip())
 
     if cargo and cargo != todos_cargos_label:
-        conds_m.append("UPPER(COALESCE(cg.nombre, '')) = UPPER(%s::text)")
-        params_m.append(str(cargo))
+        conds_m.append("UPPER(TRIM(COALESCE(cg.nombre, ''))) = UPPER(%s::text)")
+        params_m.append(str(cargo).strip())
 
     if cedula_pin and cedula_pin.strip():
         termino = f"%{cedula_pin.strip()}%"
         conds_m.append(
             """
             (
-                TRIM(COALESCE(m.pin_empleado, '')) ILIKE %s::text
+                TRIM(COALESCE(mb.pin_empleado, '')) ILIKE %s::text
                 OR TRIM(COALESCE(e.pin, '')) ILIKE %s::text
                 OR TRIM(COALESCE(e.cedula, '')) ILIKE %s::text
-                OR TRIM(COALESCE(fn_resolver_empleado_pin(m.pin_empleado), '')) ILIKE %s::text
+                OR TRIM(COALESCE(e.nombres, '')) ILIKE %s::text
+                OR TRIM(COALESCE(mb.pin_resuelto, '')) ILIKE %s::text
             )
             """
         )
-        params_m.extend([termino, termino, termino, termino])
+        params_m.extend([termino, termino, termino, termino, termino])
 
     if modo_rrhh == "sin_entrada":
         filtro_estado = "WHERE entrada_dt IS NULL AND salida_dt IS NOT NULL"
     elif modo_rrhh == "sin_salida":
         filtro_estado = "WHERE entrada_dt IS NOT NULL AND salida_dt IS NULL"
-    elif modo_rrhh == "con_salida":
-        filtro_estado = "WHERE salida_dt IS NOT NULL"
     else:
-        filtro_estado = "WHERE entrada_dt IS NOT NULL"
+        filtro_estado = """
+            WHERE entrada_dt IS NOT NULL
+              AND salida_dt IS NOT NULL
+              AND entrada_dt::date = salida_dt::date
+        """
 
     sql = f"""
-        WITH marcas_enriquecidas AS (
-            SELECT
-                m.fecha_hora::date AS fecha,
-                COALESCE(e.pin, m.pin_empleado) AS cedula,
+        WITH marcas_base AS (
+            SELECT DISTINCT
                 m.fecha_hora,
+                m.pin_empleado,
+                m.sn_dispositivo,
+                fn_resolver_empleado_pin(m.pin_empleado) AS pin_resuelto
+            FROM marcaciones m
+            WHERE m.fecha_hora >= (%s::date)::timestamp
+              AND m.fecha_hora < ((%s::date + interval '1 day'))::timestamp
+        ),
+        empleados_unicos AS (
+            SELECT DISTINCT ON (pin)
+                pin, cedula, nombres, departamento_id, cargo_id, empacadora_id
+            FROM empleados
+            ORDER BY pin, activo DESC NULLS LAST, id DESC NULLS LAST
+        ),
+        dispositivos_unicos AS (
+            SELECT DISTINCT ON (sn)
+                sn, rol, empacadora_id
+            FROM dispositivos
+            ORDER BY sn, id DESC NULLS LAST
+        ),
+        marcas_enriquecidas AS (
+            SELECT
+                mb.fecha_hora::date AS fecha,
+                COALESCE(e.pin, mb.pin_empleado) AS cedula,
+                mb.fecha_hora,
                 COALESCE(emp.nombre, '') AS hacienda,
                 COALESCE(NULLIF(UPPER(TRIM(d.rol)), ''), '') AS area,
                 reg.hora_entrada AS reg_hora_entrada,
                 reg.hora_salida AS reg_hora_salida,
                 reg.nombre_turno
-            FROM marcaciones m
-            LEFT JOIN empleados e ON e.pin = fn_resolver_empleado_pin(m.pin_empleado)
+            FROM marcas_base mb
+            LEFT JOIN empleados_unicos e ON e.pin = mb.pin_resuelto
             LEFT JOIN departamentos dept ON e.departamento_id = dept.id
             LEFT JOIN cargos cg ON e.cargo_id = cg.id
-            LEFT JOIN dispositivos d ON m.sn_dispositivo = d.sn
+            LEFT JOIN dispositivos_unicos d ON mb.sn_dispositivo = d.sn
             LEFT JOIN empacadoras emp ON COALESCE(d.empacadora_id, e.empacadora_id) = emp.id
             LEFT JOIN LATERAL (
                 SELECT
@@ -694,8 +852,6 @@ def _construir_sql_rrhh(
                     tur.nombre AS nombre_turno
                 FROM rrhh_asignaciones asig
                 LEFT JOIN rrhh_turnos tur ON asig.turno_id = tur.id
-                LEFT JOIN rrhh_reglas_jornada rj
-                    ON COALESCE(asig.regla_id, tur.regla_id) = rj.id
                 LEFT JOIN LATERAL (
                     SELECT h.hora_entrada, h.hora_salida
                     FROM rrhh_horarios h
@@ -716,7 +872,7 @@ def _construir_sql_rrhh(
                     ORDER BY
                         CASE
                             WHEN h.dias_semana IS NOT NULL
-                             AND EXTRACT(ISODOW FROM m.fecha_hora::date)::int::text = ANY(string_to_array(h.dias_semana, ','))
+                             AND EXTRACT(ISODOW FROM mb.fecha_hora::date)::int::text = ANY(string_to_array(h.dias_semana, ','))
                             THEN 0
                             ELSE 1
                         END ASC,
@@ -725,8 +881,8 @@ def _construir_sql_rrhh(
                 ) hor ON TRUE
                 WHERE e.pin IS NOT NULL
                   AND asig.activo = TRUE
-                  AND m.fecha_hora::date >= asig.vigente_desde
-                  AND (asig.vigente_hasta IS NULL OR m.fecha_hora::date <= asig.vigente_hasta)
+                  AND mb.fecha_hora::date >= asig.vigente_desde
+                  AND (asig.vigente_hasta IS NULL OR mb.fecha_hora::date <= asig.vigente_hasta)
                   AND (
                       (asig.ambito = 'EMPLEADO' AND asig.pin_empleado = e.pin)
                       OR (asig.ambito = 'CARGO' AND asig.cargo_id = e.cargo_id)
@@ -776,7 +932,20 @@ def _construir_sql_rrhh(
                             THEN primera_marca
                             ELSE NULL::timestamp
                         END
-                    ELSE primera_marca
+                    WHEN h_ent_turno IS NOT NULL AND h_sal_turno IS NULL THEN
+                        CASE
+                            WHEN primera_marca::time <= (h_ent_turno + interval '3 hours')
+                            THEN primera_marca
+                            ELSE NULL::timestamp
+                        END
+                    WHEN h_ent_turno IS NULL AND h_sal_turno IS NOT NULL THEN
+                        CASE
+                            WHEN primera_marca::time < (h_sal_turno - interval '2 hours')
+                            THEN primera_marca
+                            ELSE NULL::timestamp
+                        END
+                    WHEN primera_marca::time < TIME '12:00:00' THEN primera_marca
+                    ELSE NULL::timestamp
                 END AS entrada_dt,
                 CASE
                     WHEN cant_marcas >= 2 THEN ultima_marca
@@ -787,11 +956,24 @@ def _construir_sql_rrhh(
                             THEN primera_marca
                             ELSE NULL::timestamp
                         END
+                    WHEN h_ent_turno IS NOT NULL AND h_sal_turno IS NULL THEN
+                        CASE
+                            WHEN primera_marca::time > (h_ent_turno + interval '3 hours')
+                            THEN primera_marca
+                            ELSE NULL::timestamp
+                        END
+                    WHEN h_ent_turno IS NULL AND h_sal_turno IS NOT NULL THEN
+                        CASE
+                            WHEN primera_marca::time >= (h_sal_turno - interval '2 hours')
+                            THEN primera_marca
+                            ELSE NULL::timestamp
+                        END
+                    WHEN primera_marca::time >= TIME '12:00:00' THEN primera_marca
                     ELSE NULL::timestamp
                 END AS salida_dt
             FROM agrupado_dia
         )
-        SELECT
+        SELECT DISTINCT
             cl.fecha,
             cl.cedula,
             COALESCE(e.nombres, '') AS empleado,
@@ -803,17 +985,20 @@ def _construir_sql_rrhh(
             COALESCE(TO_CHAR(cl.entrada_dt, 'YYYY-MM-DD HH24:MI:SS'), '') AS entrada,
             COALESCE(TO_CHAR(cl.salida_dt, 'YYYY-MM-DD HH24:MI:SS'), '') AS salida
         FROM clasificado cl
-        LEFT JOIN empleados e ON e.pin = cl.cedula
+        LEFT JOIN empleados_unicos e ON e.pin = cl.cedula
         LEFT JOIN departamentos dept ON e.departamento_id = dept.id
         LEFT JOIN cargos cg ON e.cargo_id = cg.id
         {filtro_estado}
-        ORDER BY cl.fecha ASC, empleado ASC;
+        ORDER BY cl.fecha ASC, empleado ASC, cl.cedula ASC;
     """
-    return sql, tuple(params_m)
+    params_base = [f_desde, f_hasta]
+    return sql, tuple(params_base + params_m)
 
 
 def render() -> None:
     """Renderiza el Reporte RRHH con filtros manuales basados en turnos y reglas vigentes."""
+    _aplicar_estilo_compacto_rrhh()
+
     cat = _cargar_catalogos_rrhh()
     df_haciendas = cat["haciendas"]
     mapa_areas_hac = cat["mapa_areas_hac"]
@@ -923,7 +1108,8 @@ def render() -> None:
         todos_cargos_label=todos_cargos_lbl,
         cedula_pin=aplicados["cedula_pin"],
     )
-    df_res = _consultar_df_cacheado(sql_rrhh, params_rrhh)
+    with st.spinner("Consultando reporte de RR. HH...."):
+        df_res = _consultar_df_cacheado(sql_rrhh, params_rrhh)
 
     if df_res.empty:
         st.info("No se encontraron registros de RRHH para los filtros seleccionados.")
@@ -942,17 +1128,8 @@ def render() -> None:
         "salida": "Salida",
     }
 
-    _render_paginacion(
-        df_res,
-        state_key="rrhh_m_page",
-        column_config=cols_cfg,
-        page_size=PAGE_SIZE,
-    )
-    _render_descarga_excel(
-        df_res,
-        nombre_base=f"Reporte_RRHH_{aplicados['modo_cod']}_{aplicados['desde']}_{aplicados['hasta']}",
-        titulo_hoja="Reporte_RRHH",
-        column_labels=cols_cfg,
-        key_prefix="rrhh_m_xlsx",
-        total_registros=len(df_res),
+    _render_bloque_listado_rrhh(
+        df_res=df_res,
+        cols_cfg=cols_cfg,
+        nombre_base_excel=f"Reporte_RRHH_{aplicados['modo_cod']}_{aplicados['desde']}_{aplicados['hasta']}",
     )

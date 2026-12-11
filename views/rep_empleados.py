@@ -2,15 +2,82 @@
 import pandas as pd
 import streamlit as st
 from rep_common import (
-    PAGE_SIZE,
     consultar_df_cacheado,
     lbl,
-    render_descarga_excel_directa,
-    render_paginacion,
+    render_bloque_listado_paginado,
     selector_area_hacienda,
     selector_empresa,
     selector_hacienda,
 )
+
+FILAS_POR_PAGINA = 10
+
+
+def _aplicar_estilo_compacto_empleados() -> None:
+    st.markdown(
+        """
+        <style>
+        /* Cierra el espacio vertical entre barra de filtros y tabla */
+        div[data-testid="stVerticalBlock"] {
+            gap: 0.25rem !important;
+        }
+        div[data-testid="element-container"]:has(div[data-testid="stDataFrame"]),
+        div[data-testid="stDataFrame"],
+        div[data-testid="stDataFrame"] > div {
+            margin-top: 0px !important;
+            margin-bottom: 2px !important;
+            padding-top: 0px !important;
+        }
+        .rep-toolbar-spacer {
+            height: 0.95rem !important;
+            margin: 0 !important;
+            padding: 0 !important;
+        }
+
+        /* Tipografía limpia y más pequeña en filtros y tabla */
+        div[data-testid="stSelectbox"] label,
+        div[data-testid="stTextInput"] label {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            font-size: 0.68rem !important;
+            line-height: 1.05 !important;
+            margin-bottom: 1px !important;
+        }
+        div[data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+        div[data-testid="stTextInput"] input {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            min-height: 27px !important;
+            height: 27px !important;
+            font-size: 0.72rem !important;
+            padding-top: 1px !important;
+            padding-bottom: 1px !important;
+        }
+
+        div[data-testid="stDataFrame"] [role="gridcell"],
+        div[data-testid="stDataFrame"] [role="columnheader"],
+        table, th, td {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            font-size: 0.72rem !important;
+            line-height: 1.08 !important;
+        }
+        th {
+            padding: 3px 6px !important;
+        }
+        td {
+            padding: 2px 6px !important;
+        }
+
+        div[data-testid="stButton"] > button,
+        div[data-testid="stDownloadButton"] > button {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            min-height: 27px !important;
+            height: 27px !important;
+            font-size: 0.72rem !important;
+            padding: 1px 8px !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def construir_sql_empleados(
@@ -27,11 +94,11 @@ def construir_sql_empleados(
             emp.pin AS cedula,
             emp.nombres,
             COALESCE(
-                STRING_AGG(DISTINCT CONCAT('[', e_hac.codigo, '] ', e_hac.nombre), ', '),
+                STRING_AGG(DISTINCT CONCAT('[', e_hac.codigo, '] ', e_hac.nombre), ', ' ORDER BY CONCAT('[', e_hac.codigo, '] ', e_hac.nombre)),
                 ''
             ) AS haciendas_autorizadas,
             COALESCE(
-                STRING_AGG(DISTINCT NULLIF(UPPER(TRIM(eh.area_autorizada)), ''), ', '),
+                STRING_AGG(DISTINCT NULLIF(UPPER(TRIM(eh.area_autorizada)), ''), ', ' ORDER BY NULLIF(UPPER(TRIM(eh.area_autorizada)), '')),
                 ''
             ) AS area,
             COALESCE(dept.nombre, '') AS departamento,
@@ -66,8 +133,8 @@ def construir_sql_empleados(
         params.append(str(area_filtro))
 
     if departamento and departamento != todos_deptos_label:
-        conds.append("UPPER(COALESCE(dept.nombre, '')) = UPPER(%s::text)")
-        params.append(str(departamento))
+        conds.append("UPPER(TRIM(COALESCE(dept.nombre, ''))) = UPPER(TRIM(%s::text))")
+        params.append(str(departamento).strip())
 
     if cedula_pin and cedula_pin.strip():
         termino = f"%{cedula_pin.strip()}%"
@@ -75,9 +142,10 @@ def construir_sql_empleados(
             (
                 TRIM(COALESCE(emp.pin, '')) ILIKE %s::text
                 OR TRIM(COALESCE(emp.cedula, '')) ILIKE %s::text
+                OR TRIM(COALESCE(emp.nombres, '')) ILIKE %s::text
             )
         """)
-        params.extend([termino, termino])
+        params.extend([termino, termino, termino])
 
     if conds:
         sql += " WHERE " + " AND ".join(conds)
@@ -90,12 +158,14 @@ def construir_sql_empleados(
             cg.nombre,
             emp.fecha_contratacion,
             emp.activo
-        ORDER BY emp.nombres ASC;
+        ORDER BY emp.nombres ASC, emp.pin ASC;
     """
     return sql, tuple(params)
 
 
 def render(cat: dict) -> pd.DataFrame:
+    _aplicar_estilo_compacto_empleados()
+
     df_companias = cat["companias"]
     df_haciendas = cat["haciendas"]
     mapa_areas_hac = cat["mapa_areas_hac"]
@@ -176,7 +246,8 @@ def render(cat: dict) -> pd.DataFrame:
         todos_deptos_label=todos_deptos_lbl,
         cedula_pin=aplicados["cedula_pin"],
     )
-    df_resultado_emps = consultar_df_cacheado(sql_emp, params_emp if params_emp else None)
+    with st.spinner("Consultando empleados..."):
+        df_resultado_emps = consultar_df_cacheado(sql_emp, params_emp if params_emp else None)
 
     if not df_resultado_emps.empty:
         cols_emp_cfg = {
@@ -189,21 +260,16 @@ def render(cat: dict) -> pd.DataFrame:
             "fecha_contratacion": lbl(lbls, "COL_FECHA_CONTRATACION"),
             "activo": lbl(lbls, "COL_ACTIVO"),
         }
-        render_paginacion(
-            df_resultado_emps,
+        render_bloque_listado_paginado(
+            df=df_resultado_emps,
             state_key="rep_emp_page",
             column_config=cols_emp_cfg,
-            page_size=PAGE_SIZE,
+            page_size=FILAS_POR_PAGINA,
             etiqueta_total=lbl(lbls, "TOTAL_EMPLEADOS"),
-        )
-        render_descarga_excel_directa(
-            df_resultado_emps,
-            nombre_base=lbl(lbls, "ARCHIVO_EMPLEADOS"),
-            titulo_hoja=lbl(lbls, "HOJA_EMPLEADOS"),
-            column_labels=cols_emp_cfg,
-            key_prefix="rep_emp_xlsx",
-            label_descargar=lbl(lbls, "BTN_DL_EMPLEADOS"),
-            label_total=lbl(lbls, "TOTAL_EMPLEADOS"),
+            nombre_base_excel=lbl(lbls, "ARCHIVO_EMPLEADOS"),
+            titulo_hoja_excel=lbl(lbls, "HOJA_EMPLEADOS"),
+            key_prefix_excel="rep_emp_xlsx",
+            label_descargar_excel=lbl(lbls, "BTN_DL_EMPLEADOS"),
         )
     else:
         st.info(lbl(lbls, "SIN_RESULTADOS_EMPLEADOS"))

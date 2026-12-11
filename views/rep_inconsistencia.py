@@ -4,15 +4,90 @@ import pandas as pd
 import streamlit as st
 from services.asistente_ollama import render_asistente_ollama
 from rep_common import (
-    PAGE_SIZE,
     consultar_df_cacheado,
     lbl,
     rango_excede_limite,
-    render_descarga_excel_directa,
-    render_paginacion,
+    render_bloque_listado_paginado,
     selector_area_hacienda,
     selector_hacienda,
 )
+
+FILAS_POR_PAGINA = 10
+
+TIPOS_INCIDENCIA_FALLBACK = [
+    ("PIN desconocido", "PIN_DESCONOCIDO"),
+    ("Área no autorizada", "AREA_NO_AUTORIZADA"),
+    ("Área no autorizada + Marca impar", "AREA_NO_AUTORIZADA+MARCA_IMPAR"),
+    ("Marca impar", "MARCA_IMPAR"),
+    ("Activo sin marca", "ACTIVO_SIN_MARCA"),
+]
+
+
+def _aplicar_estilo_compacto_inconsistencias() -> None:
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stVerticalBlock"] {
+            gap: 0.25rem !important;
+        }
+        div[data-testid="element-container"]:has(div[data-testid="stDataFrame"]),
+        div[data-testid="stDataFrame"],
+        div[data-testid="stDataFrame"] > div {
+            margin-top: 0px !important;
+            margin-bottom: 2px !important;
+            padding-top: 0px !important;
+        }
+        .rep-toolbar-spacer {
+            height: 0.95rem !important;
+            margin: 0 !important;
+            padding: 0 !important;
+        }
+
+        div[data-testid="stSelectbox"] label,
+        div[data-testid="stTextInput"] label,
+        div[data-testid="stDateInput"] label {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            font-size: 0.68rem !important;
+            line-height: 1.05 !important;
+            margin-bottom: 1px !important;
+        }
+        div[data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+        div[data-testid="stTextInput"] input,
+        div[data-testid="stDateInput"] input {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            min-height: 27px !important;
+            height: 27px !important;
+            font-size: 0.72rem !important;
+            padding-top: 1px !important;
+            padding-bottom: 1px !important;
+        }
+
+        div[data-testid="stDataFrame"] [role="gridcell"],
+        div[data-testid="stDataFrame"] [role="columnheader"],
+        table, th, td {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            font-size: 0.72rem !important;
+            line-height: 1.08 !important;
+        }
+        th {
+            padding: 3px 6px !important;
+        }
+        td {
+            padding: 2px 6px !important;
+        }
+
+        div[data-testid="stButton"] > button,
+        div[data-testid="stDownloadButton"] > button {
+            font-family: "Segoe UI", Arial, sans-serif !important;
+            min-height: 27px !important;
+            height: 27px !important;
+            font-size: 0.72rem !important;
+            padding: 1px 8px !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def construir_sql_inconsistencias(
@@ -25,6 +100,7 @@ def construir_sql_inconsistencias(
     excl_list = sorted(excluidos_areas) if excluidos_areas else []
     area_limpia = str(area_filtro or "").strip()
     filtrar_area = bool(area_limpia and area_limpia != todas_areas_label)
+    tipo_cod = str(tipo_inc_codigo or "").strip().upper()
 
     filtros_inc_marcas = [
         "(sin_registro_maestro OR tiene_marca_no_autorizada OR MOD(total_marcas, 2) <> 0)"
@@ -39,12 +115,23 @@ def construir_sql_inconsistencias(
         filtros_inc_marcas.append("UPPER(TRIM(area)) = UPPER(TRIM(%s::text))")
         params_inc_marcas.append(area_limpia)
 
-    if tipo_inc_codigo == "PIN_DESCONOCIDO":
+    if tipo_cod == "PIN_DESCONOCIDO":
         filtros_inc_marcas.append("sin_registro_maestro = TRUE")
-    elif tipo_inc_codigo == "AREA_NO_AUTORIZADA":
-        filtros_inc_marcas.append("(sin_registro_maestro = FALSE AND tiene_marca_no_autorizada = TRUE)")
-    elif tipo_inc_codigo == "MARCA_IMPAR":
-        filtros_inc_marcas.append("(sin_registro_maestro = FALSE AND MOD(total_marcas, 2) <> 0)")
+    elif tipo_cod == "AREA_NO_AUTORIZADA":
+        filtros_inc_marcas.append(
+            "(sin_registro_maestro = FALSE AND tiene_marca_no_autorizada = TRUE AND MOD(total_marcas, 2) = 0)"
+        )
+    elif tipo_cod == "AREA_NO_AUTORIZADA+MARCA_IMPAR":
+        filtros_inc_marcas.append(
+            "(sin_registro_maestro = FALSE AND tiene_marca_no_autorizada = TRUE AND MOD(total_marcas, 2) <> 0)"
+        )
+    elif tipo_cod == "MARCA_IMPAR":
+        filtros_inc_marcas.append(
+            "(sin_registro_maestro = FALSE AND tiene_marca_no_autorizada = FALSE AND MOD(total_marcas, 2) <> 0)"
+        )
+    elif tipo_cod and tipo_cod != "TODAS":
+        filtros_inc_marcas.append("UPPER(TRIM(codigo_incidencia)) = %s::text")
+        params_inc_marcas.append(tipo_cod)
 
     filtros_ausencias = ["COALESCE(e.activo, TRUE) = TRUE", "m_dia.pin_resuelto IS NULL"]
     params_ausencias = []
@@ -69,20 +156,15 @@ def construir_sql_inconsistencias(
         )
         params_ausencias.extend([area_limpia, area_limpia])
 
-    incluir_marcas = tipo_inc_codigo in (
-        None,
+    incluir_marcas = tipo_cod in (
         "",
         "TODAS",
         "PIN_DESCONOCIDO",
         "AREA_NO_AUTORIZADA",
+        "AREA_NO_AUTORIZADA+MARCA_IMPAR",
         "MARCA_IMPAR",
-    )
-    incluir_ausencias = tipo_inc_codigo in (
-        None,
-        "",
-        "TODAS",
-        "ACTIVO_SIN_MARCA",
-    )
+    ) or (tipo_cod != "ACTIVO_SIN_MARCA")
+    incluir_ausencias = tipo_cod in ("", "TODAS", "ACTIVO_SIN_MARCA")
 
     uniones = []
     params_finales = []
@@ -315,12 +397,14 @@ def construir_sql_inconsistencias(
 
 
 def render(cat: dict) -> pd.DataFrame:
+    _aplicar_estilo_compacto_inconsistencias()
+
     df_haciendas = cat["haciendas"]
     mapa_areas_hac = cat["mapa_areas_hac"]
     areas_fisicas = cat["areas_fisicas"]
     excluidos_areas = cat["excluidos_areas"]
     lbls = cat["etiquetas"]
-    tipos_inc_bd = cat["tipos_incidencia"]
+    tipos_inc_bd = cat.get("tipos_incidencia") or []
 
     todas_areas_lbl = lbl(lbls, "TODAS_AREAS")
     btn_buscar_lbl = lbl(lbls, "BTN_BUSCAR")
@@ -335,9 +419,18 @@ def render(cat: dict) -> pd.DataFrame:
         return df_inc
 
     inc_opts_map: dict[str, str] = {lbl(lbls, "TODAS_INCIDENCIAS"): "TODAS"}
+    codigos_agregados: set[str] = set()
     for item in tipos_inc_bd:
-        if item["nombre"] and item["codigo"]:
-            inc_opts_map[item["nombre"]] = item["codigo"]
+        nom_item = str(item.get("nombre") or "").strip()
+        cod_item = str(item.get("codigo") or "").strip().upper()
+        if nom_item and cod_item and cod_item not in codigos_agregados:
+            inc_opts_map[nom_item] = cod_item
+            codigos_agregados.add(cod_item)
+
+    for nom_fb, cod_fb in TIPOS_INCIDENCIA_FALLBACK:
+        if cod_fb not in codigos_agregados and nom_fb not in inc_opts_map:
+            inc_opts_map[nom_fb] = cod_fb
+            codigos_agregados.add(cod_fb)
 
     f_i1, f_i2, f_i3, f_i4, f_i5, f_i_btn = st.columns([1.45, 1.25, 1.05, 1.05, 1.50, 0.90])
     with f_i1:
@@ -437,21 +530,16 @@ def render(cat: dict) -> pd.DataFrame:
                 "gracia_salida_min": lbl(lbls, "COL_GRACIA_SALIDA"),
                 "codigo_incidencia": lbl(lbls, "COL_INCIDENCIA"),
             }
-            render_paginacion(
-                df_inc,
+            render_bloque_listado_paginado(
+                df=df_inc,
                 state_key="rep_inc_page",
                 column_config=cols_inc_cfg,
-                page_size=PAGE_SIZE,
+                page_size=FILAS_POR_PAGINA,
                 etiqueta_total=lbl(lbls, "TOTAL_INCIDENCIAS"),
-            )
-            render_descarga_excel_directa(
-                df_inc,
-                nombre_base=f"{lbl(lbls, 'ARCHIVO_INCONSISTENCIAS')}_{aplicados['desde']}_{aplicados['hasta']}",
-                titulo_hoja=lbl(lbls, "HOJA_INCONSISTENCIAS"),
-                column_labels=cols_inc_cfg,
-                key_prefix="rep_inc_xlsx",
-                label_descargar=lbl(lbls, "BTN_DL_INCONSISTENCIAS"),
-                label_total=lbl(lbls, "TOTAL_INCIDENCIAS"),
+                nombre_base_excel=f"{lbl(lbls, 'ARCHIVO_INCONSISTENCIAS')}_{aplicados['desde']}_{aplicados['hasta']}",
+                titulo_hoja_excel=lbl(lbls, "HOJA_INCONSISTENCIAS"),
+                key_prefix_excel="rep_inc_xlsx",
+                label_descargar_excel=lbl(lbls, "BTN_DL_INCONSISTENCIAS"),
                 sugerencia_rango=sugerencia_rango_lbl,
             )
 

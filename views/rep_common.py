@@ -37,6 +37,11 @@ ETIQUETAS_UNIVERSALES = {
 }
 
 
+def _fragmento_listado(func):
+    frag = getattr(st, "fragment", None)
+    return frag(func) if callable(frag) else func
+
+
 def run_query(query, params=None, fetch=False):
     conn = get_conn()
     cur = conn.cursor()
@@ -655,7 +660,6 @@ def render_paginacion(
     with c_prev:
         if st.button("◀", key=f"{state_key}_prev", disabled=(pagina_actual <= 1), width="stretch"):
             st.session_state[state_key] = pagina_actual - 1
-            st.rerun()
     with c_info:
         st.markdown(
             f"<div style='padding-top:6px; font-size:0.82rem; color:#475569;'>"
@@ -665,7 +669,6 @@ def render_paginacion(
     with c_next:
         if st.button("▶", key=f"{state_key}_next", disabled=(pagina_actual >= total_paginas), width="stretch"):
             st.session_state[state_key] = pagina_actual + 1
-            st.rerun()
     with c_total:
         extra_txt = f" &nbsp;|&nbsp; {texto_extra_total}" if texto_extra_total else ""
         if etiqueta_total:
@@ -678,3 +681,41 @@ def render_paginacion(
             f"<div style='padding-top:6px; font-size:0.82rem;'>{txt_tot}</div>",
             unsafe_allow_html=True,
         )
+
+
+@_fragmento_listado
+def render_bloque_listado_paginado(
+    df: pd.DataFrame,
+    state_key: str,
+    column_config: dict,
+    page_size: int,
+    etiqueta_total: str,
+    nombre_base_excel: str,
+    titulo_hoja_excel: str,
+    key_prefix_excel: str,
+    label_descargar_excel: str,
+    sugerencia_rango: str = "",
+    texto_extra_total: str = "",
+) -> None:
+    if df is None or df.empty:
+        return
+
+    render_paginacion(
+        df,
+        state_key=state_key,
+        column_config=column_config,
+        page_size=page_size,
+        etiqueta_total=etiqueta_total,
+        texto_extra_total=texto_extra_total,
+    )
+    render_descarga_excel_directa(
+        df,
+        nombre_base=nombre_base_excel,
+        titulo_hoja=titulo_hoja_excel,
+        column_labels=column_config,
+        key_prefix=key_prefix_excel,
+        label_descargar=label_descargar_excel,
+        label_total=etiqueta_total,
+        sugerencia_rango=sugerencia_rango,
+        texto_extra_total=texto_extra_total,
+    )
